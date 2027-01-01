@@ -186,7 +186,7 @@ def handler_from(settings: Any, directory: Path) -> Handler:
         server = arguments_from(settings, "server")
         hints = {"readOnlyHint": "read-only"} if read_only else {"idempotentHint": "idempotent"} if idempotent else {}
         tool = tool_from(settings, server, hints)
-        # Such a check would always find nothing, which means "not done", and the step could be done twice.
+        # Such a check would never find anything. If that means "not done", the step could be done twice.
         blind = isinstance(check, LookUp) and check.needs_key and not tool.sends_key
         require(
             not blind,
@@ -206,7 +206,7 @@ def lookup_from(check: dict[str, Any], settings: dict[str, Any], directory: Path
     require("server" in check or "server" in settings, "needs a server")
     server = arguments_from(check if "server" in check else settings, "server")
     tool = tool_from(check, server, {"readOnlyHint": "read-only"})
-    contains_key, empty = check.get("contains_key", False), check.get("empty", "not-done")
+    contains_key, empty = check.get("contains_key", False), check.get("empty", "unknown")
     require(type(contains_key) is bool, "contains_key must be true or false")
     require(empty in ("unknown", "not-done"), 'empty must be "unknown" or "not-done"')
     if tool.found is None:

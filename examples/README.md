@@ -203,7 +203,8 @@ timeout = 10
 [ship.check]  # looks for a parcel with this step's reference, if the answer to book_parcel was lost
 tool = "find_parcels"
 arguments = { reference = "key" }
-found = "parcels"  # one parcel means that it was shipped, and none that it was not
+found = "parcels"  # one parcel means that it was shipped
+empty = "not-done"  # and none that it was not, because this courier finds new parcels at once
 returns = { "order.tracking" = "parcels.0.number" }
 ```
 
@@ -220,10 +221,13 @@ contains_key = true
 
 If the key is there, the step was done. If not, that proves nothing, because `git_log` only shows the last few commits. So Intent stops and asks a person, instead of doing the step again.
 
-To search for the key with a tool, use `found` and `contains_key` together. Take care with two things, because an empty list means "not done", and Intent would do the step again:
+To search for the key with a tool, use `found` and `contains_key` together. Searches often return things that are only similar, and without `contains_key`, a single one of those would count as done.
 
-- **The tool has to search inside texts.** If it only compares whole values, give it exactly the same text as the step.
-- **Some searches only find new things after a while.** Then add `empty = "unknown"`, so that an empty list proves nothing either.
+If a search finds nothing, that proves nothing either. New issues on GitHub, for example, took 5 to 10 seconds to appear in its search when we tried it. So Intent stops, and running it again a little later often settles the step. Only add `empty = "not-done"` if all of this is true, because Intent then does the step again:
+
+- The tool finds new things at once.
+- It searches inside texts, or `check` gives it exactly the same text as the step.
+- Stopping the server also stops the work. Many servers only pass a request on to a website, which may still carry it out.
 
 If a tool takes neither, there is no safe way to look, and a person has to settle a lost answer.
 
@@ -244,7 +248,7 @@ The steps are the same as above. In the handlers file you can mix commands and t
 - **If it is unclear**, for example after a timeout, Intent runs your `check` command. Without one it stops with exit code 3. Find out what happened, then run `intent resolve ID done` or `intent resolve ID not-done`.
 - Such a step is never repeated by itself, unless you set `idempotent = true`.
 - **If a command only looks at something**, such as running tests or waiting for a build, set `read_only = true`. It can then always be run again, so it never needs a `check` or a person. `read_only` and `idempotent` mean what `readOnlyHint` and `idempotentHint` mean for MCP tools, but Intent relies on them, so they have to be true.
-- **If `check` looks for the key**, your command has to pass the key on (`key` in the step, or `INTENT_KEY`). Otherwise `check` never finds anything, and Intent would do the step again. Intent can only see this mistake for MCP tools.
+- **If `check` looks for the key**, your command has to pass the key on (`key` in the step, or `INTENT_KEY`). Otherwise `check` never finds anything, and Intent could do the step again. Intent can only see this mistake for MCP tools.
 - Every step is written down before it starts, so a crash can't lose track of it.
 
 Before you use this for real:

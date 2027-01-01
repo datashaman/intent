@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import tempfile
 from collections.abc import Iterator, Mapping
@@ -165,13 +166,16 @@ class CallTool:
             raise NotDone(f"the step has no {', '.join(unknown)}")
         arguments = fill(self.tool.arguments, values) | self.tool.constants
         with tempfile.TemporaryFile() as output:
+            called_at = 0
             try:
                 options = {"timeout": self.timeout, "pass_fds": [step.lock_fd], "stderr": output}
                 with Server(self.tool.server, self.directory, **options) as server:
                     tools = server.tools()
                     for tool in (self.tool, self.check):
                         if tool and (problem := tool.problem(tools)):
-                            raise NotCalled(problem)
+                            raise NotDone(problem)
+                    # Not `tell`, because the server writes at the same position in the file.
+                    called_at = os.fstat(output.fileno()).st_size
                     return server.call(self.tool.name, arguments)
             except NotCalled as exc:
                 raise NotDone(with_output(str(exc), output)) from None
@@ -179,7 +183,8 @@ class CallTool:
                 error = NotDone if self.failure is Outcome.NOT_DONE else Unclear
                 raise error(f"{self.tool.name} failed: {str(exc)[:SAID_LIMIT]}") from None
             except NoAnswer as exc:
-                raise Unclear(with_output(str(exc), output)) from None
+                # What it printed while starting says nothing about the call.
+                raise Unclear(with_output(str(exc), output, start=called_at)) from None
 
     def __call__(self, step: Step) -> Values | None:
         result = self.call(step)
@@ -188,12 +193,13 @@ class CallTool:
 
 @dataclass(frozen=True)
 class LookUp:
-    """Asks a tool whether a step happened. It did if the tool finds exactly one thing, and it did not if the
-    tool finds nothing. Anything else, such as a list that is not where it used to be, does not tell."""
+    """Asks a tool whether a step happened. It did if the tool finds exactly one thing. Finding nothing only means
+    that it did not if the handlers file says so, because many searches take a while to find new things. Anything
+    else, such as a list that is not where it used to be, does not tell."""
 
     lookup: CallTool
     contains_key: bool = False  # only count what has the step's key in it
-    empty: Outcome = Outcome.NOT_DONE  # what finding nothing means
+    empty: Outcome = Outcome.UNKNOWN  # what finding nothing means
 
     @property
     def needs_key(self) -> bool:
@@ -216,7 +222,7 @@ class LookUp:
             raise Unclear(f"{tool.name} did not return a list called {tool.found!r}")
         if not found:
             if self.empty is Outcome.UNKNOWN:
-                raise Unclear(f"{tool.name} found nothing")
+                raise Unclear(f"{tool.name} found nothing, which may only mean that it is too early")
             return self.empty
         if self.contains_key:
             found[:] = [item for item in found if step.key in json.dumps(item)]  # the values come from what is left

@@ -28,12 +28,12 @@ def stop(process: subprocess.Popen, grace: float) -> None:
         process.wait()
 
 
-def with_output(reason: str, *files) -> str:
-    """Add the end of what a program printed, leaving room for the reason. Uses the first file with anything
-    in it."""
+def with_output(reason: str, *files, start: int = 0) -> str:
+    """Add the end of what a program printed from ``start``, leaving room for the reason. Uses the first file with
+    anything in it."""
     for file in files:
         size = file.seek(0, os.SEEK_END)
-        file.seek(max(0, size - (ERROR_LIMIT - len(reason.encode()) - 10)))
+        file.seek(max(start, size - (ERROR_LIMIT - len(reason.encode()) - 10)))
         if text := file.read().decode(errors="replace").strip():
             return f"{reason}: {text}"
     return reason

@@ -89,7 +89,7 @@ It is refused if the check also sends the key to the tool. An answer such as "no
 | The list | Means |
 |---|---|
 | has one item with the key in it | done |
-| is empty | not done |
+| is empty | not done (since v0.7.1: what `empty` says, see below) |
 | has items, but none with the key, or several | can't tell |
 
 Without this, one similar result counts as done, and the step is skipped. Other items are removed before `returns` is used, so `issues.0.number` is the number of the right one.
@@ -98,11 +98,13 @@ Without this, one similar result counts as done, and the step is skipped. Other 
 
 Some search services only find new things after a while. An empty list then doesn't mean "not done", and repeating the step would do it twice. `empty = "unknown"` in a `check` turns that answer into "can't tell".
 
+*Changed in v0.7.1, after trying GitHub's server:* `"unknown"` is now the default, and `empty = "not-done"` has to be asked for. A new issue took 5 to 10 seconds to appear in GitHub's search. With the old default, a lost answer created the same issue twice. That is too easy to get wrong, and a stop for a person does no harm.
+
 ## 5. What can still go wrong
 
 - **The key is visible** to anyone who can read the text. It is a random number and says nothing by itself, but it doesn't look nice in a title. A body or description is a better place.
 - **The check compares whole values.** If the step sends `"{note.title} (ref {key})"`, and the check looks for `"key"` with a tool that doesn't search inside texts, it finds nothing. Intent can't see this. Use the same text in both, or `contains_key`.
-- **The text can be cut off or changed**, for example if a title has a maximum length. Then the key may not be found. With `found`, an empty list would wrongly mean "not done".
+- **The text can be cut off or changed**, for example if a title has a maximum length. Then the key may not be found. With `found` and `empty = "not-done"`, an empty list would wrongly mean "not done".
 - **A value can change the meaning of a search.** In `"{note.title} in:title"`, the title could contain search commands. Searching for the key alone is safe.
 - **Someone can copy the key** into another issue or commit. With `found`, there are then two, and Intent can't tell. Without it, Intent still says "done", which is right unless the original is gone.
 
@@ -119,7 +121,7 @@ All four recommendations were accepted.
 1. **Braces inside `arguments`, or a separate `texts` table?** I recommend braces. They are shorter, and text with braces was always an error before, so no existing file changes its meaning. The cost is that `"note.title"` and `"{note.title}"` look alike, which only matters for numbers, true or false, and empty fields.
 2. **Refuse a `check` for a key that was never sent?** I recommend yes, and doing it first, as v0.6.1. It can stop a handlers file that runs today, but only one that could repeat a step.
 3. **Add `contains_key`?** I recommend yes. Without it, a key inside a text often can't be found again, and combined text would only solve half the problem.
-4. **Add `empty = "unknown"`?** I recommend yes. It is small, and there is no other safe way to use a search that lags behind.
+4. **Add `empty = "unknown"`?** I recommend yes. It is small, and there is no other safe way to use a search that lags behind. (It became the default in v0.7.1.)
 
 ## 8. Building and testing it
 

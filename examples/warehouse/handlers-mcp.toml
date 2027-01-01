@@ -18,7 +18,8 @@ timeout = 10
 [ship.check]  # looks for a parcel with this step's reference, if the answer to book_parcel was lost
 tool = "find_parcels"
 arguments = { reference = "key" }
-found = "parcels"  # one parcel means that it was shipped, and none that it was not
+found = "parcels"  # one parcel means that it was shipped
+empty = "not-done"  # and none that it was not, because this courier finds new parcels at once
 returns = { "order.tracking" = "parcels.0.number" }
 
 [cancel]

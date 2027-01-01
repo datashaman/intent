@@ -86,7 +86,7 @@ A lookup tool answers with data, not with "done" or "not done". `found` names th
 | The list | Answer |
 |---|---|
 | has one item | done |
-| is empty | not done |
+| is empty | not done (since v0.7.1, only with `empty = "not-done"`) |
 | has several items, is missing, or the tool gives an error | can't tell |
 
 The last row matters. If a server renames a field, a careless rule would read that as "no shipment", and ship again.

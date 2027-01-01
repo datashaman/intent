@@ -19,6 +19,7 @@ from .test_effects import EffectsTestCase, ReturnsTestCase
 from .test_mcp import SERVER
 
 DONE, NOT_DONE = Outcome.DONE, Outcome.NOT_DONE
+AT_ONCE = 'empty = "not-done"'  # the pretend server finds new things at once
 
 
 class ToolsTestCase(EffectsTestCase):
@@ -58,7 +59,7 @@ class ToolsTestCase(EffectsTestCase):
         """Handlers that misbehave as asked when reserving, and not after that."""
         file = self.directory / "handlers.toml"
         tables = [self.settings("reserve", *args, check=check, **options)]
-        tables += [self.settings(name, check=None if check is None else "") for name in ("pack", "ship")]
+        tables += [self.settings(name, check=None if check is None else AT_ONCE) for name in ("pack", "ship")]
         file.write_text("".join(tables))
         return load_handlers(file, self.domain)
 
@@ -130,7 +131,8 @@ class ToolTests(ToolsTestCase):
         for then, constants, outcome in (
             ("stop", "", DONE),
             ("stop", 'constants = { answer = "text" }', DONE),
-            ("refuse", "", NOT_DONE),
+            ("refuse", AT_ONCE, NOT_DONE),
+            ("stop", AT_ONCE, DONE),
         ):
             with self.subTest(then, constants=constants):
                 error = None if outcome is DONE else Blocked
@@ -169,7 +171,7 @@ class ToolTests(ToolsTestCase):
             (key, "stop", "words", "search only found things without the key"),
             (key, "stop", "copied", "search found 2"),
             (key, "stop", "renamed", "did not return a list called 'parcels'"),
-            (key, "refuse", "list", NOT_DONE),
+            (key, "refuse", "list", "could not tell: search found nothing, which may only mean that it is too early"),
             (key + 'empty = "not-done"\n', "refuse", "list", NOT_DONE),
             (key + 'empty = "unknown"\n', "refuse", "list", "could not tell: search found nothing"),
             (key + 'empty = "unknown"\n', "stop", "similar", None),
@@ -188,9 +190,31 @@ class ToolTests(ToolsTestCase):
                     _, attempt = self.reserve(then=then, check=check, error=Unsettled, says=says)
                     self.assertIsNone(attempt.outcome)
 
-    def test_empty_works_without_looking_for_the_key(self):
-        self.reserve(then="refuse", check='empty = "unknown"', error=Unsettled, says="search found nothing")
-        self.reserve(then="stop", check='empty = "unknown"')
+    def test_finding_nothing_proves_nothing_by_default(self):
+        """With GitHub's search, which takes seconds to find a new issue, the other default made a second one."""
+        for check in ("", 'empty = "unknown"'):
+            with self.subTest(check):
+                _, attempt = self.reserve(then="refuse", check=check, error=Unsettled, says="search found nothing")
+                self.assertIsNone(attempt.outcome)
+                self.reserve(then="stop", check=check)
+
+    def test_errors_leave_out_what_the_server_said_before_the_call(self):
+        log = "INFO starting"
+        for quirks, options, error, says in (
+            (("chatty",), {"then": "stop"}, Unsettled, "stopped without answering: so long$"),
+            (("chatty",), {"then": "late", "extra": "timeout = 2"}, Unsettled, "timed out after 2 seconds$"),
+        ):
+            with self.subTest(quirks, **options):
+                _, attempt = self.reserve(*quirks, **options, error=error)
+                self.assertRegex(attempt.error, says)
+                self.assertNotIn(log, attempt.error)
+        # If it never got to the call, that is all there is to go by.
+        _, attempt = self.reserve("chatty", "broken", error=Blocked)
+        self.assertRegex(attempt.error, f"the server stopped.*: {log}\n")
+        # A mistake in the handlers file is not the fault of the server.
+        with mock.patch.object(self, "settings", self.changed('"book"', '"boook"')):
+            _, attempt = self.reserve("chatty", error=Blocked)
+        self.assertRegex(attempt.error, "has no tool 'boook', only: book, search$")
 
     def test_a_check_can_be_a_command_and_the_other_way_around(self):
         answer = f"check = [{json.dumps(sys.executable)}, '-c', 'print(\"done\")']"
@@ -246,8 +270,8 @@ class ToolTests(ToolsTestCase):
         text = '{ reference = "{order.sku} ({key})" }'
         settings = self.changed('reference = "key"', 'reference = "{order.sku} ({key})"')
         with mock.patch.object(self, "settings", settings):
-            journal, attempt = self.reserve(then="stop", check="", error=Blocked)  # it looks for the key alone
-            self.assertEqual(attempt.outcome, NOT_DONE)
+            # It looks for the key alone, and this search only compares whole values.
+            self.reserve(then="stop", check="", error=Unsettled, says="search found nothing")
         both = self.changed('{ reference = "key" }', text, settings)
         with mock.patch.object(self, "settings", both):
             journal, attempt = self.reserve(then="stop", check="")
@@ -381,7 +405,7 @@ class StillRunningTests(ToolsTestCase):
     def test_a_tool_that_takes_too_long_does_not_finish_unseen(self):
         """What went wrong with a script around MCP's own library: two parcels shipped, and none recorded."""
         journal, attempt = self.reserve(
-            then="late", extra="timeout = 2", check="", error=Blocked, says="timed out after 2"
+            then="late", extra="timeout = 2", check=AT_ONCE, error=Blocked, says="timed out after 2"
         )
         self.assertEqual((attempt.outcome, attempt.settled_by), (NOT_DONE, "check"))
         (self.directory / "go").touch()
@@ -448,7 +472,7 @@ class ToolCrashTests(ToolsTestCase, test_effects.CrashTests):
     """Kill Intent before database statements and around calls, as for other handlers, but not at every point."""
 
     def modes(self):
-        return {"check": self.load(check="")}
+        return {"check": self.load(check=AT_ONCE)}
 
     def fresh_world(self, name):
         self.directory = self.directory / name

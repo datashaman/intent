@@ -157,6 +157,8 @@ def tools(cursor):
 def main():
     if "slow" in QUIRKS:
         time.sleep(0.6)
+    if "chatty" in QUIRKS:
+        print("INFO starting", file=sys.stderr, flush=True)
     if "broken" in QUIRKS:
         sys.exit(1)
     if "parent" in QUIRKS and os.fork() == 0:
