@@ -589,8 +589,8 @@ returns = { "order.tracking" = "shipments.0.number" }
 | Setting | Meaning |
 |---|---|
 | `server` | Required, unless there is a `url`. The program and its arguments, as for `command`. It is started for each call, and stopped after it |
-| `url` | The address of a server on the web, instead of `server`. *New since v0.8* |
-| `token` | Only with `url`. A command that prints an access token for that server. *New since v0.8* |
+| `url` | The address of a server on the web, instead of `server`. *New in v0.9* |
+| `token` | Only with `url`. A command that prints an access token for that server. *New in v0.9* |
 | `tool` | Required. The name of the tool |
 | `arguments` | For each argument, where its value comes from: `key`, or `alias.field` for a record the action is bound to, including `alias.id`. A null is sent as null. Values can also be combined, see below |
 | `constants` | Arguments with a fixed value |
@@ -641,7 +641,7 @@ After the call, the input of a server that Intent started is closed. If it does 
 
 ##### Servers on the web
 
-*New since v0.8.* With `url`, Intent connects to a server that is already running, over MCP's Streamable HTTP:
+*New in v0.9.* With `url`, Intent connects to a server that is already running, over MCP's Streamable HTTP:
 
 ```toml
 [ship]
@@ -674,7 +674,7 @@ With `keep_looking`, a `check` with a `url` also looks again if its server can't
 
 ##### Drafts
 
-`intent mcp-tools SERVER...` starts a server in the current directory and prints a draft of a handlers file with all its tools. `intent mcp-tools ADDRESS [TOKEN-COMMAND...]` does the same for a server on the web (*new since v0.8*): anything with `://` in it is an address, and what follows it is the command that prints the token, which the draft has as `token`. It calls none of them and opens no database. The draft is entirely commented out, whatever the server says. Arguments in it have an empty source, which is not valid until it is filled in.
+`intent mcp-tools SERVER...` starts a server in the current directory and prints a draft of a handlers file with all its tools. `intent mcp-tools ADDRESS [TOKEN-COMMAND...]` does the same for a server on the web (*new in v0.9*): anything with `://` in it is an address, and what follows it is the command that prints the token, which the draft has as `token`. It calls none of them and opens no database. The draft is entirely commented out, whatever the server says. Arguments in it have an empty source, which is not valid until it is filled in.
 
 #### 9.4.3 After a run
 
