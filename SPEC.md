@@ -494,7 +494,7 @@ Running an objective that already holds commits nothing. A run interrupted part-
 
 ### 9.4 Real steps
 
-*New in v0.3.* From Python (`intent_runtime.effects`), `run_with_handlers(journal, objective, handlers)` runs an objective as in [§9.3](#93-running-an-objective), but performs each action for real. The action's effects ([§8](#8-transitions)) are then a prediction, recorded once the step is done. On the command line, `intent run OBJECTIVE --handlers FILE` does the same with commands ([§9.4.1](#941-handlers-file)).
+*New in v0.3.* From Python (`intent_runtime.effects`), `run_with_handlers(journal, objective, handlers)` runs an objective as in [§9.3](#93-running-an-objective), but performs each action for real. The action's effects ([§8](#8-transitions)) are then a prediction, recorded once the step is done. On the command line, `intent run OBJECTIVE --handlers FILE` does the same with commands ([§9.4.1](#941-handlers-file)) or MCP tools ([§9.4.2](#942-mcp-tools)).
 
 Every capability MUST have a `Handler` or be marked `RECORD_ONLY`, which commits the action as in §9.2 and does nothing else. A capability that returns values MUST have a `Handler`. This is checked before anything runs.
 
@@ -538,7 +538,7 @@ Real steps need a database file, and Linux or macOS. The lock only works on one 
 
 #### 9.4.1 Handlers file
 
-A TOML file with one table per capability, each either `record_only = true` or:
+A TOML file with one table per capability: `record_only = true`, an MCP tool ([§9.4.2](#942-mcp-tools)), or:
 
 | Setting | Meaning |
 |---|---|
@@ -566,6 +566,60 @@ Commands run in the directory of the handlers file. They get a JSON object on st
 - `check` MUST print `done` or `not-done` and exit with code 0. If the capability returns values, they follow on the same line: `done {"order.tracking": "1Z999"}`. Anything else settles nothing. An exit code alone is not enough, because a script that merely breaks also exits with a code such as 1.
 - What the command prints is not shown. After anything but done, the last part of it (up to 4,096 characters, with the reason) is kept in the attempt. It can contain secrets.
 - The command inherits the lock, so a program it leaves running keeps the database `Busy`. To leave one running on purpose, close the file descriptor in `INTENT_LOCK_FD` for it.
+
+#### 9.4.2 MCP tools
+
+*New since v0.5.* Instead of `command`, a table can have `server`: a handler that calls a tool of an [MCP](https://modelcontextprotocol.io) server. Only servers that Intent starts itself are supported, with protocol version 2026-07-28, or 2024-11-05 up to 2025-11-25.
+
+```toml
+[ship]
+server = ["npx", "-y", "courier-mcp@1.4.0"]
+tool = "create_shipment"
+arguments = { reference = "key", sku = "order.sku" }
+constants = { service = "express" }
+returns = { "order.tracking" = "shipment.number" }
+
+[ship.check]
+tool = "find_shipments"
+arguments = { reference = "key" }
+found = "shipments"
+returns = { "order.tracking" = "shipments.0.number" }
+```
+
+| Setting | Meaning |
+|---|---|
+| `server` | Required. The program and its arguments, as for `command`. It is started for each call, and stopped after it |
+| `tool` | Required. The name of the tool |
+| `arguments` | For each argument, where its value comes from: `key`, or `alias.field` for a record the action is bound to, including `alias.id`. A null is sent as null |
+| `constants` | Arguments with a fixed value |
+| `returns` | For each value the capability returns, where it is in the answer. All of them are required, except in a `check` |
+| `found` | Only in a `check`, and required there. Where in the answer the list of what it found is |
+
+`timeout`, `failure`, `check`, `idempotent`, `read_only` and `retries` are as in §9.4.1. The timeout covers everything from starting the server. `check` is a command, or a table with the settings above; its `server` may be left out if the step has one. A command can also have such a table as its `check`.
+
+The **answer** is the structured content of the result, or else its text if that is JSON. A place in it is a path such as `shipments.0.number`, or `.` for the whole answer.
+
+**Before the call**, the server is asked to describe its tools. The step is not done, and the tool not called, if the server:
+
+- can't be started, can't be used, or takes too long;
+- does not have the tool, or describes it in a way that does not fit `arguments`, `constants`, `returns` or `found`;
+- says that the tool is not read-only (`readOnlyHint` is false) although `read_only` is true, or not idempotent (`idempotentHint` is false) although `idempotent` is true.
+
+A `check` on the same server is examined at the same time, and MUST NOT be described as not read-only. Hints have no other effect. In particular, a `readOnlyHint` that is true does not make a step `read_only`.
+
+**After the call:**
+
+| The server | Outcome |
+|---|---|
+| sends a result | done |
+| sends an error, or a result with `isError` | as `failure` says |
+| asks for more input, sends something else, stops, or takes too long | unknown |
+
+A **`check`** answers done if `found` is a list with exactly one item, and not done if it is an empty list. Anything else settles nothing.
+
+After the call the server's input is closed. If it does not stop within 2 seconds, it is stopped like a command, with its children.
+
+#### 9.4.3 After a run
 
 `intent attempts` lists all attempts; the `outcome` of an open one is `null`. `intent resolve ID done` or `intent resolve ID not-done` settles an open one. Values are given as `--value order.tracking=1Z999`, once for each. A run that stops with `Unsettled` exits with code 3, and with 1 for any other error. The result of `intent run` lists steps that were not done under `failed`, even if it found another way.
 
@@ -648,4 +702,5 @@ Out of scope for v0.5 (see also the [README](README.md#limits)): entity creation
 | §9.3 | `test_journal_restart_resumes_and_idempotent_objective` |
 | §9.4 | `tests/test_effects.py`; `CrashTests` kills the process before every database statement and around every real step |
 | §9.4.1 | `tests/test_commands.py` |
+| §9.4.2 | `tests/test_tools.py`, and `tests/test_mcp.py` for the protocol |
 | §9.5 | `AnalysisTests` (one test per classification, plus `test_every_reported_dead_end_is_real`) |

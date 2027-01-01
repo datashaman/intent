@@ -1,0 +1,368 @@
+import json
+import os
+import random
+import signal
+import subprocess
+import sys
+import time
+import unittest
+from unittest import mock
+
+from intent_runtime import mcp
+from intent_runtime.commands import load_handlers
+from intent_runtime.effects import Busy, Unsettled, run_with_handlers
+from intent_runtime.language import DomainError
+from intent_runtime.runtime import Blocked, Outcome, achieved
+
+from . import test_effects
+from .test_effects import EffectsTestCase, ReturnsTestCase
+from .test_mcp import SERVER
+
+DONE, NOT_DONE = Outcome.DONE, Outcome.NOT_DONE
+
+
+class ToolsTestCase(EffectsTestCase):
+    """Runs steps with tools of the pretend server, which writes what it really did in the ledger."""
+
+    RETURNS = {}
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(mcp, "GRACE", 0.2)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def settings(self, name, *quirks, then="answer", extra="", check=None, returns=None):
+        argv = [sys.executable, str(SERVER), "real", *quirks]
+        stock = ', stock = "stock.id"' if name == "reserve" else ""
+        lines = [
+            f"[{name}]",
+            f"server = {json.dumps(argv)}",
+            'tool = "book"',
+            f'arguments = {{ reference = "key", order = "order.id"{stock} }}',
+            f'constants = {{ what = "{name}", then = "{then}" }}',
+            self.RETURNS.get(name, "") if returns is None else returns,
+            extra,
+        ]
+        if check is not None:
+            lines += [
+                f"[{name}.check]",
+                'tool = "search"',
+                'arguments = { reference = "key" }',
+                'found = "parcels"',
+                check,
+            ]
+        return "\n".join(lines) + "\n"
+
+    def load(self, *args, check=None, **options):
+        """Handlers that misbehave as asked when reserving, and not after that."""
+        file = self.directory / "handlers.toml"
+        tables = [self.settings("reserve", *args, check=check, **options)]
+        tables += [self.settings(name, check=None if check is None else "") for name in ("pack", "ship")]
+        file.write_text("".join(tables))
+        return load_handlers(file, self.domain)
+
+    def reserve(self, *args, error=None, says="", **options):
+        """Reserve on a new database; returns the journal and the last attempt."""
+        self.db = self.directory / f"{time.monotonic_ns()}.db"
+        self.ledger.unlink(missing_ok=True)
+        journal, handlers = self.open(), self.load(*args, **options)
+        if error is None:
+            run_with_handlers(journal, "reserve_orders", handlers)
+        else:
+            with self.assertRaisesRegex(error, says):
+                run_with_handlers(journal, "reserve_orders", handlers)
+        return journal, journal.attempts()[-1]
+
+
+class ToolTests(ToolsTestCase):
+    def test_steps_are_done_with_tools(self):
+        for quirks in ((), ("old",)):
+            with self.subTest(quirks):
+                self.db, self.ledger = self.directory / f"{len(quirks)}.db", self.directory / "ledger"
+                self.ledger.unlink(missing_ok=True)
+                journal = self.open()
+                run_with_handlers(journal, "fulfil_orders", self.load(*quirks))
+                self.assertTrue(achieved(self.domain, journal.snapshot()[1], "fulfil_orders"))
+                self.assertEqual([action for _, action in self.world()], self.recorded(journal))
+                self.assertEqual([key for key, _ in self.world()], [a.key for a in journal.attempts()])
+                self.assertEqual(journal.attempts()[0].command[-1], "tool=book")
+
+    def test_what_each_ending_means(self):
+        for then, error, says, happened in (
+            ("refuse", Unsettled, "book failed: the depot is closed", 0),
+            ("fail", Unsettled, "book failed: lost the connection", 1),
+            ("stop", Unsettled, "stopped without answering: so long", 1),
+        ):
+            with self.subTest(then):
+                self.reserve(then=then, error=error, says=says)
+                self.assertEqual(len(self.world()), happened)
+        _, attempt = self.reserve(
+            then="refuse", extra='failure = "not-done"', error=Blocked, says="the depot is closed"
+        )
+        self.assertEqual(attempt.outcome, NOT_DONE)
+        self.reserve(then="stop", extra='failure = "not-done"', error=Unsettled)  # not an error, but no answer
+
+    def test_nothing_happened_before_the_call(self):
+        for quirks, extra, says in (
+            (("broken",), "", "the server stopped"),
+            (("slow",), "timeout = 0.3", "timed out after 0.3 seconds"),
+            (("endless",), "", "the list never ends"),
+        ):
+            with self.subTest(quirks):
+                _, attempt = self.reserve(*quirks, extra=extra, error=Blocked, says=says)
+                self.assertEqual((attempt.outcome, attempt.settled_by), (NOT_DONE, "handler"))
+        self.assertEqual(self.world(), [])
+
+    def test_a_check_has_to_find_exactly_one(self):
+        for then, constants, outcome in (
+            ("stop", "", DONE),
+            ("stop", 'constants = { answer = "text" }', DONE),
+            ("refuse", "", NOT_DONE),
+        ):
+            with self.subTest(then, constants=constants):
+                error = None if outcome is DONE else Blocked
+                journal, _ = self.reserve(then=then, check=constants, error=error)
+                self.assertEqual({(a.outcome, a.settled_by) for a in journal.attempts()}, {(outcome, "check")})
+        for then, answer, says in (
+            ("stop", "renamed", "could not tell: search did not return a list called 'parcels'"),
+            ("refuse", "renamed", "could not tell: search did not return a list called 'parcels'"),
+            ("refuse", "null", "could not tell: search did not return a list called 'parcels'"),
+            ("stop", "twice", "could not tell: search found 2"),
+            ("refuse", "refuse", "could not tell: search failed: log in first"),
+        ):
+            with self.subTest(then, answer=answer):
+                constants = f'constants = {{ answer = "{answer}" }}'
+                _, attempt = self.reserve(then=then, check=constants, error=Unsettled, says=says)
+                self.assertIsNone(attempt.outcome)
+
+    def test_a_check_that_cannot_be_done_says_nothing_about_the_step(self):
+        says = "The check could not tell: could not start ./missing"
+        self.reserve(then="refuse", check='server = ["./missing"]', error=Unsettled, says=says)
+
+    def test_a_check_can_be_a_command_and_the_other_way_around(self):
+        answer = f"check = [{json.dumps(sys.executable)}, '-c', 'print(\"done\")']"
+        _, attempt = self.reserve(then="stop", extra=answer)
+        self.assertEqual(attempt.settled_by, "check")
+        file = self.directory / "handlers.toml"
+        server = json.dumps([sys.executable, str(SERVER), "real"])
+        script = (
+            "import json, sys; step = json.load(sys.stdin); "
+            "print(json.dumps([step['key'], '']), file=open('ledger', 'a')); sys.exit(1)"
+        )
+        file.write_text(
+            f"[reserve]\ncommand = [{json.dumps(sys.executable)}, '-c', {json.dumps(script)}]\n"
+            f'[reserve.check]\nserver = {server}\ntool = "search"\n'
+            'arguments = { reference = "key" }\nfound = "parcels"\n'
+            "[pack]\nrecord_only = true\n[ship]\nrecord_only = true\n"
+        )
+        self.db = self.directory / "other.db"
+        journal = self.open()
+        run_with_handlers(journal, "reserve_orders", load_handlers(file, self.domain))
+        self.assertEqual({a.settled_by for a in journal.attempts()}, {"check"})
+
+    def test_a_hint_can_only_make_intent_more_careful(self):
+        for quirk, extra, says in (
+            ("writes", "read_only = true", "says that 'book' is not read-only"),
+            ("once", "idempotent = true", "says that 'book' is not idempotent"),
+        ):
+            with self.subTest(quirk):
+                self.reserve(quirk, extra=extra, error=Blocked, says=says)
+                self.assertEqual(self.world(), [])
+                self.reserve(extra=extra)  # no hint is no contradiction
+                self.reserve(quirk)
+        self.reserve("once", "looks", extra="idempotent = true")  # reading twice is fine
+        self.reserve("meddles", check="", error=Blocked, says="says that 'search' is not read-only")
+        # "Read-only" from the server alone does not make an unclear step safe to repeat.
+        self.reserve("looks", then="stop", error=Unsettled)
+
+    def test_mistakes_are_found_before_the_tool_is_called(self):
+        for old, new, says in (
+            ('"book"', '"boook"', "has no tool 'boook', only: book, search"),
+            ('reference = "key", order', "order", "'book' also needs: reference"),
+            ("then =", "thne =", "'book' has no argument 'thne'"),
+            ('tool = "search"', 'tool = "find"', "has no tool 'find'"),
+            ('{ reference = "key" }', '{ refrence = "key" }', "'search' has no argument 'refrence'"),
+            ('found = "parcels"', 'found = "parcel"', "'search' does not return 'parcel'"),
+        ):
+            with self.subTest(new), mock.patch.object(self, "settings", self.changed(old, new)):
+                self.reserve("precise", check="", error=Blocked, says=says)
+                self.assertEqual(self.world(), [])
+
+    def changed(self, old, new):
+        settings = self.settings
+
+        def changed(name, *args, **options):
+            text = settings(name, *args, **options)
+            if name == "reserve":
+                self.assertIn(old, text)
+                text = text.replace(old, new, 1)
+            return text
+
+        return changed
+
+    def test_mistakes_in_the_handlers_file(self):
+        for old, new, says in (
+            ("[reserve]", '[reserve]\ncommand = ["x"]', "a command or a server, not both"),
+            ("server = ", "servr = ", "needs a command, a server"),
+            ("server = [", "server = [3, ", "server must be a list of strings"),
+            ("tool = ", "tol = ", "unknown settings: tol"),
+            ('tool = "book"', "", "tool must be the name of a tool"),
+            ('"order.id"', "3", "arguments must be a table"),
+            ('"order.id"', '"order.ID"', "argument order: 'order.ID' is not key, or a field such as order.id"),
+            ('"order.id"', '"pending"', "argument order: 'pending' is not key"),
+            ("what = ", "order = ", "in both arguments and constants: order"),
+            ("what = ", "when = 2027-01-01, what = ", "constants can't contain dates"),
+            ("what = ", "much = inf, what = ", "constants can't contain dates"),
+            ("constants = {", "constants = 3 # {", "constants must be a table"),
+            ("constants", 'returns = { "order.sku" = "sku" }\nconstants', "reserve does not return order.sku"),
+            ("constants", 'found = "x"\nconstants', "unknown settings: found"),
+            ('found = "parcels"', "", "check: a check needs found"),
+            ('found = "parcels"', 'found = "parcels"\ntimeout = 3', "check: unknown settings: timeout"),
+            ('{ reference = "key" }', '{ reference = "ky" }', "argument reference: 'ky' is not key"),
+            ("[reserve.check]", "read_only = true\n[reserve.check]", "a read-only step needs no check"),
+        ):
+            with (
+                self.subTest(new),
+                mock.patch.object(self, "settings", self.changed(old, new)),
+                self.assertRaisesRegex(DomainError, f"handlers.toml: reserve: .*{says}"),
+            ):
+                self.load(check="")
+        file = self.directory / "handlers.toml"
+        file.write_text('[reserve]\ncommand = ["x"]\ncheck = { tool = "search", found = "." }')
+        with self.assertRaisesRegex(DomainError, "check: needs a server"):
+            load_handlers(file)
+
+
+class StillRunningTests(ToolsTestCase):
+    def test_a_tool_that_takes_too_long_does_not_finish_unseen(self):
+        """What went wrong with a script around MCP's own library: two parcels shipped, and none recorded."""
+        journal, attempt = self.reserve(
+            then="late", extra="timeout = 2", check="", error=Blocked, says="timed out after 2"
+        )
+        self.assertEqual((attempt.outcome, attempt.settled_by), (NOT_DONE, "check"))
+        (self.directory / "go").touch()
+        time.sleep(0.3)
+        self.assertEqual(self.world(), [])
+        run_with_handlers(journal, "reserve_orders", self.load(check=""))
+        self.assertEqual(len(self.world()), 2)
+
+    def test_a_child_that_gets_away_still_counts_as_running(self):
+        journal, attempt = self.reserve(then="hide", extra="timeout = 2", check="", error=Busy)
+        self.assertIsNone(attempt.outcome)
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                run_with_handlers(journal, "reserve_orders", self.load(check=""))
+                break
+            except Busy:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.1)
+        self.assertEqual([(a.outcome, a.settled_by) for a in journal.attempts()][0], (DONE, "check"))
+        self.assertEqual([key for key, _ in self.world()], [a.key for a in journal.attempts()])
+
+    def test_intent_dies_during_a_call(self):
+        self.load(then="late", check="")
+        (self.directory / "spec.intent").write_text(self.source)
+        (self.directory / "spec.seed.json").write_text(json.dumps(self.seed))
+        options = [
+            "--spec",
+            "spec.intent",
+            "--db",
+            str(self.db),
+            "run",
+            "reserve_orders",
+            "--handlers",
+            "handlers.toml",
+        ]
+        process = subprocess.Popen(
+            [sys.executable, "-m", "intent_runtime", *options],
+            cwd=self.directory,
+            env=os.environ | {"PYTHONPATH": str(SERVER.parent.parent)},
+        )
+        deadline = time.monotonic() + 20
+        while not (self.directory / "busy").exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        process.send_signal(signal.SIGKILL)
+        process.wait()
+        journal = self.open()
+        with self.assertRaises(Busy):
+            run_with_handlers(journal, "reserve_orders", self.load(check=""))
+        (self.directory / "go").touch()
+        while True:
+            try:
+                run_with_handlers(journal, "reserve_orders", self.load(check=""))
+                break
+            except Busy:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+        self.assertEqual([key for key, _ in self.world()], [a.key for a in journal.attempts() if a.outcome is DONE])
+        self.assertEqual(len(self.world()), 2)
+
+
+class ToolCrashTests(ToolsTestCase, test_effects.CrashTests):
+    """Kill Intent before database statements and around calls, as for other handlers, but not at every point."""
+
+    def modes(self):
+        return {"check": self.load(check="")}
+
+    def fresh_world(self, name):
+        self.directory = self.directory / name
+        self.directory.mkdir()
+        self.db, self.ledger = self.directory / "intent.db", self.directory / "ledger"
+
+    def test_every_single_crash(self):
+        top = self.directory
+        for point in range(1, 200, 3):
+            self.directory = top
+            self.fresh_world(str(point))
+            if self.run_and_die("reserve_orders", self.modes()["check"], point) == 0:
+                break
+            with self.subTest(point=point):
+                self.assert_recovers("reserve_orders", "check", self.modes()["check"])
+        self.assertGreater(point, 30)
+
+    def test_repeated_crashes_including_during_recovery(self):
+        rng = random.Random(0)
+        for _ in range(8):
+            self.run_and_die("fulfil_orders", self.modes()["check"], rng.randint(1, 50))
+        self.assert_recovers("fulfil_orders", "check", self.modes()["check"])
+
+
+class ReturnedValueToolTests(ReturnsTestCase, ToolsTestCase):
+    """Reservations return order.confirmation, an int."""
+
+    RETURNS = {
+        "reserve": 'returns = { "order.confirmation" = "parcel.number" }',
+        "ship": 'returns = { "order.tracking" = "parcel.text" }',
+    }
+
+    def confirmations(self, journal):
+        return [order["confirmation"] for order in journal.snapshot()[1]["Order"].values() if order["confirmation"]]
+
+    def test_values_come_from_the_place_that_was_named(self):
+        journal, _ = self.reserve()
+        self.assertEqual(sorted(self.confirmations(journal)), [1, 2])
+
+    def test_a_missing_value_leaves_the_step_open(self):
+        for then, says in (("forget", "order.confirmation is missing"), ("misspell", "is 'one', not int")):
+            with self.subTest(then):
+                _, attempt = self.reserve(then=then, error=Unsettled, says=says)
+                self.assertTrue(attempt.lacks_value)
+                # A check that only finds the step does not help, and one that also finds the number does.
+                self.reserve(then=then, check="", error=Unsettled, says=says)
+                check = 'returns = { "order.confirmation" = "parcels.0.number" }'
+                journal, attempt = self.reserve(then=then, check=check)
+                self.assertEqual(attempt.settled_by, "check")
+                self.assertEqual(sorted(self.confirmations(journal)), [1, 2])
+
+    def test_every_value_needs_a_place(self):
+        with self.assertRaisesRegex(DomainError, "returns has to say where to find order.confirmation"):
+            self.load(returns="")
+        with self.assertRaisesRegex(DomainError, "reserve does not return order.sku"):
+            self.load(check='returns = { "order.sku" = "sku" }')
+
+
+if __name__ == "__main__":
+    unittest.main()

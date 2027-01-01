@@ -152,7 +152,9 @@ def main() -> int:
                 options = {"max_states": args.max_states, "solver": args.solver, "time_limit": args.time_limit}
                 earlier = len(journal.attempts())
                 if args.handlers:
-                    committed = run_with_handlers(journal, args.objective, load_handlers(args.handlers), **options)
+                    committed = run_with_handlers(
+                        journal, args.objective, load_handlers(args.handlers, domain), **options
+                    )
                 else:
                     committed = run(journal, args.objective, **options)
                 revision, state = journal.snapshot()

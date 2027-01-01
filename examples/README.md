@@ -174,6 +174,8 @@ Rules can ask whether a returned value is there, but not what it is. [SPEC §3.7
 - **If a command only looks at something**, such as running tests or waiting for a build, set `read_only = true`. It can then always be run again, so it never needs a `check` or a person. `read_only` and `idempotent` mean what `readOnlyHint` and `idempotentHint` mean for MCP tools, but Intent relies on them, so they have to be true.
 - Every step is written down before it starts, so a crash can't lose track of it.
 
+- **A handler can also call a tool of an MCP server**, without a script. [SPEC §9.4.2](../SPEC.md#942-mcp-tools) has the settings.
+
 Before you use this for real:
 
 - A handlers file can run any command, so only use one you trust.

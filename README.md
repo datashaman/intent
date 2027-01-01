@@ -77,7 +77,7 @@ These options go before the command:
 | [docs/performance.md](docs/performance.md) | How large a problem it can handle, and using the clingo solver |
 | [docs/design-real-steps.md](docs/design-real-steps.md) | Why real steps work the way they do |
 | [docs/design-returned-values.md](docs/design-returned-values.md) | Why rules can't read the values that real steps return |
-| [docs/design-mcp-tools.md](docs/design-mcp-tools.md) | How MCP tools could do real steps (not built yet) |
+| [docs/design-mcp-tools.md](docs/design-mcp-tools.md) | Why steps that call MCP tools work the way they do |
 
 ## Limits
 

@@ -40,12 +40,14 @@ class Unclear(Exception):
 class Unsettled(DomainError):
     """Only a person can find out whether a real step happened, or what it returned."""
 
-    def __init__(self, attempt: Attempt):
+    def __init__(self, attempt: Attempt, check_failed: str | None = None):
         reason = attempt.error or "the run stopped before its outcome was recorded"
         if attempt.lacks_value:
             message = "was done, but a value it returned is missing. Find it, then resolve it as done with that value."
         else:
             message = "may or may not have happened. Find out which, then resolve it as done or not-done."
+        if check_failed:
+            reason += f". The check could not tell: {check_failed}"
         super().__init__(f"Attempt {attempt.id}, {attempt.action}, {message} What is known: {reason}")
         self.attempt = attempt
 
@@ -187,6 +189,7 @@ class Report:
     outcome: Outcome
     error: str | None = None
     returned: Values | None = None
+    check_failed: str | None = None
 
 
 def done(journal: Journal, step: Step, given: Any) -> Report:
@@ -219,11 +222,14 @@ def check(journal: Journal, attempt: Attempt, handler: Handler, step: Step) -> R
         return Report(Outcome.UNKNOWN)
     try:
         answer = handler.check(step)
-    except Exception:
-        return Report(Outcome.UNKNOWN)
+    except Unclear as exc:
+        return Report(Outcome.UNKNOWN, check_failed=str(exc))
+    except Exception as exc:
+        return Report(Outcome.UNKNOWN, check_failed=f"{type(exc).__name__}: {exc}")
     if answer is Outcome.DONE or step.returns and isinstance(answer, Mapping):
         report = done(journal, step, {} if answer is Outcome.DONE else answer)
-        if report.error:
+        # If it only says "done" again, what we know about the missing value already is more precise.
+        if report.error and not (answer is Outcome.DONE and journal.open_attempt().lacks_value):
             journal.unclear(attempt, report.error)
         return report
     if answer is Outcome.NOT_DONE and not journal.open_attempt().lacks_value:
@@ -247,7 +253,7 @@ def find_out(journal: Journal, attempt: Attempt, handler: Handler, lock: Lock) -
             lock.renew()
             report, settled_by = check(journal, attempt, handler, describe(journal, attempt, lock)), "check"
     if report.outcome is Outcome.UNKNOWN:
-        raise Unsettled(journal.open_attempt())
+        raise Unsettled(journal.open_attempt(), report.check_failed)
     journal.settle(attempt, report.outcome, settled_by, report.returned)
     return report.outcome
 

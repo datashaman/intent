@@ -1,11 +1,9 @@
-"""Handlers that run commands, and the TOML file that lists them."""
+"""Handlers that run commands, and the TOML file that lists all handlers."""
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
-import signal
 import subprocess
 import tempfile
 import tomllib
@@ -14,8 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from .effects import RECORD_ONLY, Handler, NotDone, Step, Unclear
-from .language import DomainError, require
-from .runtime import ERROR_LIMIT, Outcome, Values
+from .language import Domain, DomainError, require
+from .processes import stop, with_output
+from .runtime import Outcome, Values
+from .tools import CallTool, LookUp, check_names, tool_from
 
 DEFAULT_TIMEOUT = 60.0  # seconds
 OUTPUT_LIMIT = 1_000_000  # bytes read of what a command prints as an answer
@@ -50,25 +50,8 @@ class Command:
         try:
             return process.wait(self.timeout)
         except BaseException:  # a timeout, or Ctrl-C
-            stop(process)
+            stop(process, GRACE)
             raise
-
-
-def stop(process: subprocess.Popen) -> None:
-    """Stop a command and its children: ask first, then kill whatever is left."""
-    signal_group(process, signal.SIGTERM)
-    try:
-        process.wait(GRACE)
-    except subprocess.TimeoutExpired:
-        pass
-    finally:
-        signal_group(process, signal.SIGKILL)
-        process.wait()
-
-
-def signal_group(process: subprocess.Popen, number: int) -> None:
-    with contextlib.suppress(ProcessLookupError, PermissionError):  # they have all gone already
-        os.killpg(process.pid, number)
 
 
 def payload(step: Step) -> dict[str, Any]:
@@ -119,17 +102,6 @@ def json_from(file) -> Any:
         return text
 
 
-def with_output(reason: str, *files) -> str:
-    """Add the end of what the command printed, leaving room for the reason. Uses the first file with anything
-    in it."""
-    for file in files:
-        size = file.seek(0, os.SEEK_END)
-        file.seek(max(0, size - (ERROR_LIMIT - 200)))
-        if text := file.read().decode(errors="replace").strip():
-            return f"{reason}: {text}"
-    return reason
-
-
 @dataclass(frozen=True)
 class Check:
     """Asks whether a step happened. The command must say so in words, because scripts that merely break also
@@ -154,8 +126,9 @@ class Check:
         return Outcome(answer)
 
 
-def load_handlers(path: str | Path) -> dict[str, Handler]:
-    """Read a handlers file. Commands run in the directory that the file is in."""
+def load_handlers(path: str | Path, domain: Domain | None = None) -> dict[str, Handler]:
+    """Read a handlers file. Commands and servers run in the directory that the file is in. With the domain,
+    the names it uses are checked too, and not only when a step needs them."""
     path = Path(path)
     try:
         tables = tomllib.loads(path.read_text())
@@ -164,10 +137,19 @@ def load_handlers(path: str | Path) -> dict[str, Handler]:
     handlers = {}
     for name, settings in tables.items():
         try:
-            handlers[name] = handler_from(settings, path.resolve().parent)
+            handlers[name] = handler = handler_from(settings, path.resolve().parent)
+            if domain and name in domain.capabilities:
+                if isinstance(handler.perform, CallTool):
+                    check_names(handler.perform.tool, domain, name, complete=True)
+                if isinstance(handler.check, LookUp):
+                    check_names(handler.check.lookup.tool, domain, name, complete=False)
         except DomainError as exc:
             raise DomainError(f"{path}: {name}: {exc}") from None
     return handlers
+
+
+SHARED = {"check", "timeout", "failure", "retries", "idempotent", "read_only"}
+CALL = {"server", "tool", "arguments", "constants", "returns"}
 
 
 def handler_from(settings: Any, directory: Path) -> Handler:
@@ -175,10 +157,9 @@ def handler_from(settings: Any, directory: Path) -> Handler:
     if "record_only" in settings:
         require(settings == {"record_only": True}, "record_only must be true, with no other settings")
         return RECORD_ONLY
-    known = {"command", "check", "timeout", "failure", "retries", "idempotent", "read_only"}
-    unknown = sorted(set(settings) - known)
-    require(not unknown, f"unknown settings: {', '.join(unknown)}")
-    require("command" in settings, "needs a command, or record_only = true")
+    require("command" in settings or "server" in settings, "needs a command, a server, or record_only = true")
+    require(not {"command", "server"} <= set(settings), "needs a command or a server, not both")
+    only_known(settings, SHARED | (CALL if "server" in settings else {"command"}))
     timeout = settings.get("timeout", DEFAULT_TIMEOUT)
     require(type(timeout) in (int, float) and 0 < timeout < float("inf"), "timeout must be a number of seconds above 0")
     failure = settings.get("failure", "unknown")
@@ -192,17 +173,43 @@ def handler_from(settings: Any, directory: Path) -> Handler:
     needless = sorted({"check", "failure", "idempotent"} & set(settings)) if read_only else []
     require(not needless, f"a read-only step needs no {' or '.join(needless)}")
 
-    def command(name: str) -> Command:
-        argv = settings[name]
-        valid = type(argv) is list and argv and all(type(part) is str and "\0" not in part for part in argv) and argv[0]
-        require(bool(valid), f'{name} must be a list of strings, such as ["./ship", "--fast"]')
-        return Command(tuple(argv), directory, timeout)
+    check = None
+    if type(settings.get("check")) is dict:
+        try:
+            check = lookup_from(settings["check"], settings, directory, timeout)
+        except DomainError as exc:
+            raise DomainError(f"check: {exc}") from None
+    elif "check" in settings:
+        check = Check(Command(arguments_from(settings, "check"), directory, timeout))
 
-    return Handler(
-        Perform(command("command"), Outcome(failure)),
-        check=Check(command("check")) if "check" in settings else None,
-        idempotent=idempotent,
-        retries=retries,
-        command=tuple(settings["command"]),
-        read_only=read_only,
-    )
+    if "server" in settings:
+        server = arguments_from(settings, "server")
+        hints = {"readOnlyHint": "read-only"} if read_only else {"idempotentHint": "idempotent"} if idempotent else {}
+        tool = tool_from(settings, server, hints)
+        beside = check.lookup.tool if isinstance(check, LookUp) and check.lookup.tool.server == server else None
+        perform, command = CallTool(tool, directory, timeout, Outcome(failure), beside), (*server, f"tool={tool.name}")
+    else:
+        command = arguments_from(settings, "command")
+        perform = Perform(Command(command, directory, timeout), Outcome(failure))
+    return Handler(perform, check, idempotent, retries, command, read_only)
+
+
+def lookup_from(check: dict[str, Any], settings: dict[str, Any], directory: Path, timeout: float) -> LookUp:
+    only_known(check, CALL | {"found"})
+    require("server" in check or "server" in settings, "needs a server")
+    server = arguments_from(check if "server" in check else settings, "server")
+    tool = tool_from(check, server, {"readOnlyHint": "read-only"}, check=True)
+    return LookUp(CallTool(tool, directory, timeout))
+
+
+def only_known(settings: dict[str, Any], known: set[str]) -> None:
+    unknown = sorted(set(settings) - known)
+    require(not unknown, f"unknown settings: {', '.join(unknown)}")
+
+
+def arguments_from(settings: dict[str, Any], name: str) -> tuple[str, ...]:
+    """A program and its arguments."""
+    argv = settings[name]
+    valid = type(argv) is list and argv and all(type(part) is str and "\0" not in part for part in argv) and argv[0]
+    require(bool(valid), f'{name} must be a list of strings, such as ["./ship", "--fast"]')
+    return tuple(argv)

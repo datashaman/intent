@@ -1,6 +1,6 @@
 # Design: MCP tools as handlers (v0.6)
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. The first two are built, and [SPEC §9.4.2](../SPEC.md#942-mcp-tools) describes the result exactly.
 
 This builds on [real steps](design-real-steps.md) and [returned values](design-returned-values.md).
 
@@ -63,7 +63,7 @@ timeout = 600
 - **`returns`** says where in the tool's result each returned value is.
 - `timeout`, `retries`, `failure`, `idempotent` and `read_only` mean what they mean now. `check` can also be a command.
 
-Names and types are checked against the spec before anything runs, as far as the spec knows them.
+Names are checked against the spec before anything runs. Just before a call, the handler is also compared with the server's own description of its tools, including the tool for `check`. So a typing mistake shows up at once, and not when a check is suddenly needed.
 
 ## 4. What an answer means
 
@@ -132,7 +132,7 @@ With a client of our own, or with that part of the library replaced, the test in
 
 The last row is a real cost. The July 2026 version removed the opening handshake, for example, and there will be servers that have not changed yet. The client has to try the new way first and then the old one. My trial version did both in 36 lines, without proper error handling. I expect about 150.
 
-It would run as a command like any other, so stopping it, the lock and the time limit need no new code.
+*Changed while building it:* the client runs inside Intent, and not as a command of its own. Intent starts the server in a session that it can stop as a whole, and gives it the lock. This is simpler, and a time limit that passes before the tool is called then certainly means "not done". With everything above, the client is about 300 lines.
 
 ## 7. What can still go wrong
 

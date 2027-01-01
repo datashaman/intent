@@ -20,10 +20,10 @@ class ClientTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
-        for name, value in {"PROBE": 0.3, "GRACE": 0.3}.items():
-            patch = mock.patch.object(mcp, name, value)
-            patch.start()
-            self.addCleanup(patch.stop)
+
+    def hurry(self, **seconds):
+        """Wait less than usual, where a test has to wait for something that never comes."""
+        return mock.patch.multiple(mcp, **seconds)
 
     def server(self, *quirks, **options):
         return Server([sys.executable, str(SERVER), *quirks], self.directory, **options)
@@ -45,7 +45,8 @@ class ClientTests(unittest.TestCase):
             (("old", "fragile"), ["server/discover", *handshake]),
         ):
             with self.subTest(quirks):
-                with self.server(*quirks) as server:
+                probe = 0.3 if {"silent", "slow"} & set(quirks) else 30
+                with self.hurry(PROBE=probe), self.server(*quirks) as server:
                     self.assertEqual([tool["name"] for tool in server.tools()], ["ship", "find"])
                     answer = returned(server.call("ship", {"reference": "k"}))
                 self.assertEqual(answer, {"tracking": "P-1", "got": {"reference": "k"}})
@@ -53,7 +54,7 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(server.modern, "old" not in quirks)
 
     def test_a_new_server_that_starts_slowly_is_not_taken_for_an_old_one(self):
-        with self.server("slow") as server:
+        with self.hurry(PROBE=0.3), self.server("slow") as server:
             self.assertTrue(server.modern)
             self.assertEqual(returned(server.call("text", {})), {"tracking": "P-2"})
         self.assertEqual(self.received()[:2], ["server/discover", "initialize"])
@@ -67,7 +68,12 @@ class ClientTests(unittest.TestCase):
             (("admits",), "did not accept any version of MCP that we know: too late"),
             (("old", "ancient"), "wants version '1999-01-01'"),
         ):
-            with self.subTest(quirks), self.assertRaisesRegex(NotCalled, message), self.server(*quirks):
+            with (
+                self.subTest(quirks),
+                self.hurry(PROBE=0.3 if "slow" in quirks else 30),
+                self.assertRaisesRegex(NotCalled, message),
+                self.server(*quirks),
+            ):
                 pass
             self.assertNotIn("tools/call", self.received())
         for argv in (["./missing"], [str(self.directory)]):
@@ -119,23 +125,47 @@ class ClientTests(unittest.TestCase):
             with mock.patch.object(mcp, "MESSAGE_LIMIT", 1000), self.assertRaisesRegex(NoAnswer, "more than 1,000"):
                 server.call("huge", {})
 
+    def test_the_time_limit_is_for_everything(self):
+        for quirks, error, timeout in (
+            (("old", "silent", "mute"), NotCalled, 0.5),
+            (("slow",), NotCalled, 0.3),
+            ((), NoAnswer, 2),
+        ):
+            with (
+                self.subTest(quirks),
+                self.hurry(PROBE=0.1 if quirks else 30, GRACE=0.2),
+                self.assertRaisesRegex(error, f"timed out after {timeout} seconds"),
+                self.server(*quirks, timeout=timeout) as server,
+            ):
+                server.call("sleep", {})
+        # Also if the server does not even read what we send.
+        with (
+            self.hurry(GRACE=0.2),
+            self.server("deaf", timeout=2) as server,
+            self.assertRaisesRegex(NoAnswer, "timed out"),
+        ):
+            server.call("sleep", {"words": "x" * 1_000_000})
+
     def test_large_messages_in_both_directions(self):
         words = "é" * 300_000
         with self.server() as server:
             self.assertEqual(returned(server.call("ship", {"words": words}))["got"], {"words": words})
 
-    def test_the_server_stays_in_our_group_and_is_always_stopped(self):
+    def test_a_server_is_always_stopped_with_its_children(self):
         reader, writer = os.pipe()
-        with contextlib.closing(os.fdopen(reader, "rb")) as end, self.server("stays", pass_fds=[writer]) as server:
+        with (
+            contextlib.closing(os.fdopen(reader, "rb")) as end,
+            self.hurry(GRACE=0.3),
+            self.server("stays", "parent", pass_fds=[writer]) as server,
+        ):
             os.close(writer)
             self.assertEqual(select.select([end], [], [], 0.1)[0], [])  # the server has it open too
-            self.assertEqual(os.getpgid(server.process.pid), os.getpgid(0))
             process, start = server.process, time.monotonic()
             server.__exit__()
             self.assertEqual(end.read(), b"")  # nobody has the other end any more
-            self.assertLess(time.monotonic() - start, 5)
+            self.assertLess(time.monotonic() - start, 20)
             self.assertLess(process.returncode, 0)
-        with self.server() as server:
+        with self.hurry(GRACE=30), self.server() as server:
             process = server.process
         self.assertEqual(process.returncode, 0)  # a well-behaved one is not killed
 

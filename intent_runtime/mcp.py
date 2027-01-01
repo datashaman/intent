@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import select
 import subprocess
 import time
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .processes import stop
 
 VERSION = "2026-07-28"  # every request says which version it uses
 OLD_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")  # these begin with a handshake
@@ -42,16 +44,26 @@ class NoAnswer(Exception):
 class Server:
     """A running MCP server. Use it in a ``with`` statement, which starts and stops it.
 
-    It stays in our process group, so that whoever stops us stops it too. ``pass_fds`` are files to keep open in
-    it, such as the lock on a database.
+    It gets its own session, so that stopping it also stops its children. ``timeout`` is in seconds, from starting
+    the server to the last answer. ``pass_fds`` are files to keep open in it, such as the lock on a database.
+    ``stderr`` is where its messages go.
     """
 
-    def __init__(self, argv: Sequence[str], directory: str | Path | None = None, pass_fds: Sequence[int] = ()):
-        self.argv, self.directory, self.pass_fds = list(argv), directory, tuple(pass_fds)
+    def __init__(
+        self,
+        argv: Sequence[str],
+        directory: str | Path | None = None,
+        timeout: float | None = None,
+        pass_fds: Sequence[int] = (),
+        stderr: Any = None,
+    ):
+        self.argv, self.directory, self.timeout = list(argv), directory, timeout
+        self.pass_fds, self.stderr = tuple(pass_fds), stderr
         self.process: subprocess.Popen | None = None
         self.modern = True  # whether it speaks VERSION, and not one of OLD_VERSIONS
 
     def __enter__(self) -> Server:
+        self.deadline = None if self.timeout is None else time.monotonic() + self.timeout
         try:
             self._start()
             self._connect()
@@ -105,8 +117,11 @@ class Server:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             bufsize=0,
+            stderr=self.stderr,
             pass_fds=self.pass_fds,
+            start_new_session=True,
         )
+        os.set_blocking(self.process.stdin.fileno(), False)
 
     def _connect(self) -> None:
         """Find out which version the server speaks: ask the new way first, and then the old way."""
@@ -189,18 +204,21 @@ class Server:
 
     def _write(self, message: dict[str, Any]) -> None:
         data = memoryview(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
-        try:
-            while data:
-                data = data[self.process.stdin.write(data) :]
-        except OSError:
-            raise NoAnswer("the server stopped") from None
+        while data:
+            # Keep reading too, or we could both be waiting for the other to read.
+            if self._wait(writing=True):
+                try:
+                    data = data[self.process.stdin.write(data) or 0 :]
+                except OSError:
+                    raise NoAnswer("the server stopped") from None
 
     def _reply(self, *ids: int, timeout: float | None = None) -> tuple[int, dict[str, Any]]:
-        """Wait for a reply to any of these requests."""
+        """Wait for a reply to any of these requests. Raises TimeoutError after ``timeout``, if that comes before
+        the time limit for everything."""
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             while not self.messages:
-                self._read(deadline)
+                self._wait(deadline)
             message = self.messages.popleft()
             if "method" in message:
                 if "id" in message and not self.modern:  # new servers don't ask anything this way
@@ -210,11 +228,22 @@ class Server:
             elif message.get("id") in ids:
                 return message["id"], message
 
-    def _read(self, deadline: float | None) -> None:
-        """Wait for more output, and keep the messages in it. Anything else, such as logging, is ignored."""
-        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-        if not select.select([self.process.stdout], [], [], remaining)[0]:
+    def _wait(self, deadline: float | None = None, writing: bool = False) -> bool:
+        """Wait until there is something to read, and read it, or until we can write. True if we can write."""
+        limits = [limit for limit in (deadline, self.deadline) if limit is not None]
+        remaining = max(0.0, min(limits) - time.monotonic()) if limits else None
+        stdin = [self.process.stdin] if writing else []
+        readable, writable, _ = select.select([self.process.stdout], stdin, [], remaining)
+        if readable:
+            self._read()
+        elif not writable:
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                raise NoAnswer(f"timed out after {self.timeout:g} seconds")
             raise TimeoutError
+        return bool(writable)
+
+    def _read(self) -> None:
+        """Keep the messages in what the server sent. Anything else, such as logging, is ignored."""
         data = self.process.stdout.read(65536)
         if not data:
             raise NoAnswer("the server stopped without answering")
@@ -229,20 +258,19 @@ class Server:
                 self.messages.extend(m for m in (found if type(found) is list else [found]) if type(m) is dict)
 
     def _stop(self) -> None:
-        """Let the server finish by itself, then ask it to stop, then kill it."""
-        process = self.process
+        """Let the server finish by itself, then stop it and whatever it started."""
+        process, self.process = self.process, None
         if process is None:
             return
         with contextlib.suppress(OSError):
             process.stdin.close()
-        for insist in (process.terminate, process.kill, None):
-            try:
-                process.wait(None if insist is None else GRACE)
-                break
-            except subprocess.TimeoutExpired:
-                insist()
-        process.stdout.close()
-        self.process = None
+        try:
+            process.wait(GRACE)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            stop(process, GRACE)
+            process.stdout.close()
 
 
 def reason(reply: dict[str, Any]) -> str:
