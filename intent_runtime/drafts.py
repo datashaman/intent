@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator, Sequence
+from itertools import islice
 from typing import Any
 
 from .tools import as_dict
@@ -11,6 +12,7 @@ from .tools import as_dict
 TEXT_LIMIT = 200  # characters of a description, or of anything else the server says
 DEPTH_LIMIT = 4  # how deep to look for places in an answer
 PLACE_LIMIT = 30  # how many of them to list
+SEARCH_LIMIT = 1000  # how many to look at, since a schema can refer to itself
 
 INTRODUCTION = """\
 # The tools of this MCP server, as a handlers file to finish. Everything is commented out.
@@ -37,11 +39,13 @@ def draft(server: Sequence[str], tools: Sequence[dict[str, Any]]) -> str:
 def table(server: Sequence[str], tool: dict[str, Any]) -> Iterator[str]:
     """The lines for one tool. Settings start with "#", and everything else with "# "."""
     hints, takes = as_dict(tool.get("annotations")), as_dict(tool.get("inputSchema"))
-    arguments = {name: as_dict(about) for name, about in as_dict(takes.get("properties")).items()}
+    arguments = {name: simple(about, takes) for name, about in as_dict(takes.get("properties")).items()}
     required = takes.get("required")
     needed = [name for name in arguments if type(required) is list and name in required]
-    answer = list(places(as_dict(tool.get("outputSchema"))))
-    lists = [place for place, kind in answer if kind == "array"]
+    gives = as_dict(tool.get("outputSchema"))
+    answer = list(islice(places(simple(gives, gives), gives), SEARCH_LIMIT))
+    # A list inside a list, such as the tags of a parcel, is not the list of what it found.
+    lists = [place for place, kind in answer if "array" in kind.split(" or ") and "0" not in place.split(".")]
     read_only = hints.get("readOnlyHint") is True
     check = read_only and (bool(lists) or not answer)  # a check needs a list, or an answer that is not described
 
@@ -53,9 +57,11 @@ def table(server: Sequence[str], tool: dict[str, Any]) -> Iterator[str]:
         yield "# Places in its answer:"
         yield from (f"#   {plain(place)} ({kind})" for place, kind in answer[:PLACE_LIMIT])
         if len(answer) > PLACE_LIMIT:
-            yield f"#   and {len(answer) - PLACE_LIMIT} more"
+            yield "#   and more"
     if read_only:
         yield "# The server says that it changes nothing."
+    if check and not answer:
+        yield "# It does not describe its answer. If that is only text, without a list, it can't be a check."
     yield "#[CAPABILITY.check]" if check else "#[CAPABILITY]"
     yield f"#server = [{', '.join(map(quoted, server))}]"
     yield f"#tool = {quoted(tool['name'])}"
@@ -70,16 +76,37 @@ def table(server: Sequence[str], tool: dict[str, Any]) -> Iterator[str]:
         yield "#idempotent = true"
 
 
-def places(schema: dict[str, Any], place: str = "", depth: int = 0) -> Iterator[tuple[str, str]]:
+def places(schema: dict[str, Any], root: dict[str, Any], place: str = "", depth: int = 0) -> Iterator[tuple[str, str]]:
     """Each place in an answer and its type: ("parcels", "array"), then ("parcels.0.number", "string")."""
     inside = as_dict(schema.get("properties")) or ({"0": schema["items"]} if "items" in schema else {})
     for name, about in inside.items():
         if "." in name:  # a path can't name it
             continue
-        path, about = f"{place}.{name}" if place else name, as_dict(about)
+        path, about = f"{place}.{name}" if place else name, simple(about, root)
         yield path, kind_of(about)
         if depth < DEPTH_LIMIT:
-            yield from places(about, path, depth + 1)
+            yield from places(about, root, path, depth + 1)
+
+
+def simple(schema: Any, root: dict[str, Any], depth: int = 0) -> dict[str, Any]:
+    """A schema without references to other parts of ``root``, and without a choice such as "text or null"."""
+    schema = as_dict(schema)
+    for _ in range(DEPTH_LIMIT):
+        reference = schema.get("$ref")
+        if type(reference) is not str:
+            break
+        target: Any = root
+        for part in reference[2:].split("/"):
+            target = as_dict(target).get(part)
+        schema = as_dict(target) | {name: value for name, value in schema.items() if name != "$ref"}
+    choices = schema.get("anyOf", schema.get("oneOf"))
+    if type(choices) is not list or depth == 2:
+        return schema
+    options = [simple(choice, root, depth + 1) for choice in choices]
+    useful = [option for option in options if option.get("type") != "null"]
+    only = useful[0] if len(useful) == 1 else {}
+    kinds = list(dict.fromkeys(map(kind_of, options)))
+    return {name: value for name, value in only.items() if name != "enum"} | schema | {"type": kinds}
 
 
 def kind_of(schema: dict[str, Any]) -> str:

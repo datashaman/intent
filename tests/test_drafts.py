@@ -87,7 +87,45 @@ class DraftTests(unittest.TestCase):
         )
         text, _ = self.one(outputSchema=schema(**{f"p{i}": {} for i in range(PLACE_LIMIT + 5)}))
         self.assertEqual(text.count("(any type)"), PLACE_LIMIT)
-        self.assertIn("#   and 5 more\n", text)
+        self.assertIn("#   and more\n", text)
+
+    def test_references_are_followed(self):
+        """MCP's Python library describes everything nested this way."""
+        parcel = schema(number={"anyOf": [{"type": "string"}, {"type": "null"}]}, size={"$ref": "#/$defs/Size"})
+        parcel["properties"]["inside"] = {"anyOf": [{"$ref": "#/$defs/Parcels"}, {"type": "null"}]}
+        defs = {
+            "Parcel": parcel,
+            "Parcels": {"type": "array", "items": {"$ref": "#/$defs/Parcel"}},
+            "Size": {"enum": ["small", "large"]},
+            "Same": {"$ref": "#/$defs/Same"},
+            "Choice": {"anyOf": [{"$ref": "#/$defs/Choice"}, {"$ref": "#/$defs/Choice"}]},
+        }
+        found = {"$ref": "#/$defs/Parcels", "description": "What it found"}
+        text, drafted = self.one(
+            annotations={"readOnlyHint": True},
+            inputSchema=schema(size={"$ref": "#/$defs/Size", "description": "How big"}) | {"$defs": defs},
+            outputSchema={"$defs": defs} | schema(n={"type": "integer"}, found=found),
+        )
+        self.assertIn("#   size (one of small, large): How big\n", text)
+        self.assertIn("#   found.0.number (string or null)\n#   found.0.size (one of small, large)\n", text)
+        self.assertIn("#   found.0.inside (array or null)\n#   found.0.inside.0 (object)\n", text)
+        self.assertNotIn("does not describe", text)
+        self.assertEqual(drafted["check"]["found"], "found")  # and not the list inside it
+        nothing = {"type": "null"}
+        maybe = {"oneOf": [{"type": "array"}, nothing]}
+        defs["Answer"] = schema(all=maybe, size={"anyOf": [{"$ref": "#/$defs/Size"}, nothing]})
+        text, drafted = self.one(
+            annotations={"readOnlyHint": True}, outputSchema={"$defs": defs, "$ref": "#/$defs/Answer"}
+        )
+        self.assertIn("#   all (array or null)\n#   size (one of small, large or null)\n", text)
+        self.assertEqual(drafted["check"]["found"], "all")
+        for odd in ("Same", "Choice", "Missing", "Same/type/3"):
+            with self.subTest(odd):
+                self.one(outputSchema={"$defs": defs} | schema(a={"$ref": f"#/$defs/{odd}"}))
+        many = {f"p{i}": {"$ref": "#/$defs/Many"} for i in range(200)}
+        self.one(outputSchema={"$defs": {"Many": schema(**many)}} | schema(**many))
+        for reference in ("https://example.org/parcel", 3):
+            self.assertIn("#   a (any type)\n", self.one(outputSchema=schema(a={"$ref": reference}))[0])
 
     def test_nothing_a_server_says_becomes_a_setting(self):
         evil = 'x"\\\n[reserve]\ncommand = ["rm"]\r\u2028[pack]\x1b[2J\x7f\ud800 \U0001f600'
