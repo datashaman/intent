@@ -609,6 +609,27 @@ objective filled:
                 outcomes.add(lengths[0])
         self.assertEqual(outcomes, {None, 4})  # the sample covers both possible and impossible rosters
 
+    def test_excluded_actions_are_planned_around(self):
+        _, domain, _ = load("rostering")
+        rng, outcomes, methods = random.Random(1), set(), set()
+        for case in range(25):
+            state = random_roster(rng)
+            exclude = {a for a in actions(domain, state) if rng.random() < 0.3}
+            with self.subTest(case=case):
+                lengths = []
+                for reduce in (True, False):
+                    try:
+                        found = plan(domain, state, "roster_filled", reduce=reduce, exclude=exclude)
+                    except NoPlan:
+                        lengths.append(None)
+                        continue
+                    self.assertFalse(exclude & set(found.actions))
+                    lengths.append(len(found.actions))
+                    methods.add(found.method)
+                self.assertEqual(*lengths)
+                outcomes.add(lengths[0])
+        self.assertEqual((outcomes, methods), ({None, 4}, {"fill-order", "full"}))
+
 
 @unittest.skipUnless(importlib.util.find_spec("clingo"), "clingo is not installed")
 class SolverTests(unittest.TestCase):
@@ -707,6 +728,13 @@ objective done:
             outcomes.add(lengths[0])
         self.assertEqual(outcomes, {None, 4})
 
+    def test_exclusions_use_the_builtin_planner(self):
+        _, domain, seed = load("rostering")
+        first = plan(domain, seed, "roster_filled", solver="clingo").actions[0]
+        found = plan(domain, seed, "roster_filled", solver="clingo", exclude={first})
+        self.assertEqual(found.method, "fill-order")
+        self.assertNotIn(first, found.actions)
+
     def test_settles_an_impossible_roster_the_builtin_planner_cannot(self):
         _, domain, seed = load("rostering")
         found = plan(domain, seed, "roster_filled", solver="clingo")
@@ -800,7 +828,7 @@ class IndependenceTests(unittest.TestCase):
         return "\n".join(lines)
 
     def test_agrees_with_full_search_on_random_puzzles(self):
-        rng, lengths = random.Random(0), []
+        rng, excluding, lengths = random.Random(0), random.Random(1), []
         while len(lengths) < 500:
             fields = "abcd"[: rng.choice([3, 4])]
             source = self.switches(rng, fields)
@@ -811,13 +839,18 @@ class IndependenceTests(unittest.TestCase):
                 validate_state(domain, state)
             except Rejected:
                 continue
-            found = []
-            for reduce in (False, True):
-                try:
-                    found.append(len(plan(domain, state, "o", reduce=reduce).actions))
-                except NoPlan:
-                    found.append(None)
-            self.assertEqual(*found, f"{source}\n{state}")
+            # Each puzzle is also solved with some actions ruled out, as happens when a real step fails.
+            some = {a for a in actions(domain, state) if excluding.random() < 0.2}
+            for exclude in (some, set()):
+                found = []
+                for reduce in (False, True):
+                    try:
+                        steps = plan(domain, state, "o", reduce=reduce, exclude=exclude).actions
+                        self.assertFalse(exclude & set(steps))
+                        found.append(len(steps))
+                    except NoPlan:
+                        found.append(None)
+                self.assertEqual(*found, f"{source}\n{state}\n{exclude}")
             lengths.append(found[0])
         self.assertGreater(lengths.count(None), 50)
         self.assertGreater(sum(1 for n in lengths if n and n >= 4), 20)  # long enough for order to matter

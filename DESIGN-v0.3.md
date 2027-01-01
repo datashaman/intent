@@ -1,6 +1,6 @@
 # Design: capabilities that do real work (v0.3)
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. Stages 1 and 2 are built; [SPEC §9.4](SPEC.md#94-real-steps) describes them exactly.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. Stages 1 to 3 are built; [SPEC §9.4](SPEC.md#94-real-steps) describes them exactly.
 
 ## 1. The problem
 

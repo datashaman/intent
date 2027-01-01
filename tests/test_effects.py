@@ -8,19 +8,19 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from intent_runtime.effects import (
     RECORD_ONLY,
     Busy,
     Handler,
     NotDone,
-    StepFailed,
     Unsettled,
     resolve,
     run_with_handlers,
 )
 from intent_runtime.language import DomainError
-from intent_runtime.runtime import Action, Journal, Outcome, achieved, plan, run
+from intent_runtime.runtime import Action, Blocked, Journal, NoPlan, Outcome, SearchLimit, achieved, plan, run
 
 from .test_runtime import load
 
@@ -53,6 +53,21 @@ class EffectsTestCase(unittest.TestCase):
 
     def look(self, step):
         return DONE if step.key in dict(self.world()) else NOT_DONE
+
+    def make_room(self):
+        """Let either warehouse fill both orders, so there is another way if one refuses."""
+        for stock in self.seed["Stock"].values():
+            stock.update(capacity=5, available=5)
+
+    def refuse(self, warehouse):
+        """A handler for a world where one warehouse accepts nothing."""
+
+        def perform(step):
+            if step.records.get("stock", {}).get("id") == warehouse:
+                raise NotDone(f"{warehouse} is closed")
+            self.write(step)
+
+        return perform
 
     def handlers(self, perform=None, **options):
         return {name: Handler(perform or self.write, **options) for name in self.domain.capabilities}
@@ -129,7 +144,7 @@ class OutcomeTests(EffectsTestCase):
         def refuse(step):
             raise NotDone("warehouse closed")
 
-        journal, attempt = self.stops_with(StepFailed, refuse)
+        journal, attempt = self.stops_with(Blocked, refuse)
         self.assertEqual(
             (attempt.outcome, attempt.settled_by, attempt.error), (NOT_DONE, "handler", "warehouse closed")
         )
@@ -189,7 +204,7 @@ class OutcomeTests(EffectsTestCase):
         self.assertEqual([action for _, action in self.world()], self.recorded(journal))
 
         self.db = self.directory / "did-not.db"
-        _, attempt = self.stops_with(StepFailed, did_not, check=self.look)
+        _, attempt = self.stops_with(Blocked, did_not, check=self.look)
         self.assertEqual((attempt.outcome, attempt.settled_by), (NOT_DONE, "check"))
 
     def test_a_check_that_cannot_tell_settles_nothing(self):
@@ -224,6 +239,81 @@ class OutcomeTests(EffectsTestCase):
 
         _, attempt = self.stops_with(Unsettled, lost_then_unreachable, idempotent=True)
         self.assertEqual((attempt.outcome, attempt.tries, attempt.error), (None, 2, "could not connect"))
+
+
+class AnotherWayTests(EffectsTestCase):
+    def test_a_failed_step_is_planned_around(self):
+        self.make_room()
+        self.assertEqual(
+            {dict(a.bindings).get("stock") for a in plan(self.domain, self.seed, "reserve_orders").actions}, {"north"}
+        )
+        journal = self.open()
+        committed = run_with_handlers(journal, "fulfil_orders", self.handlers(self.refuse("north")))
+        self.assertEqual(len(committed), 6)
+        self.assertEqual([action for _, action in self.world()], self.recorded(journal))
+        orders = journal.snapshot()[1]["Order"]
+        self.assertEqual([orders[o]["stock"] for o in ("A-small", "B-large")], ["south", "south"])
+        failed = [str(a.action) for a in journal.attempts() if a.outcome is NOT_DONE]
+        self.assertEqual(
+            failed, ["reserve(order=A-small, stock=north)", "reserve(order=B-large, stock=north)"]
+        )  # each was tried once, then left alone
+
+    def test_a_way_that_leads_nowhere_is_not_started(self):
+        # A-small fits in north too, but then B-large fits nowhere. So nothing at all is reserved.
+        journal = self.open()
+        with self.assertRaises(Blocked) as caught:
+            run_with_handlers(journal, "fulfil_orders", self.handlers(self.refuse("south")))
+        self.assertIsInstance(caught.exception, NoPlan)
+        self.assertIn("\n- reserve(order=A-small, stock=south) was not done: south is closed", str(caught.exception))
+        self.assertEqual([str(f.action) for f in caught.exception.failures], ["reserve(order=A-small, stock=south)"])
+        self.assertEqual((self.world(), journal.events()), ([], []))
+        # Only that run gave up on it.
+        self.assertEqual(len(run_with_handlers(journal, "fulfil_orders", self.handlers())), 6)
+
+    def test_every_failure_is_remembered(self):
+        def closed(step):
+            self.assertLess(len(journal.attempts()), 5)  # or it would try the two in turn forever
+            raise NotDone("closed")
+
+        self.make_room()
+        journal = self.open()
+        with self.assertRaises(Blocked) as caught:
+            run_with_handlers(journal, "fulfil_orders", self.handlers(closed))
+        self.assertEqual(
+            [str(f.action) for f in caught.exception.failures],
+            ["reserve(order=A-small, stock=north)", "reserve(order=A-small, stock=south)"],
+        )
+        self.assertEqual(len(journal.attempts()), 2)
+
+    def test_work_done_before_getting_stuck_is_kept(self):
+        def no_shipping(step):
+            if step.action.capability == "ship":
+                raise NotDone("no courier")
+            self.write(step)
+
+        journal = self.open()
+        with self.assertRaisesRegex(Blocked, "no courier"):
+            run_with_handlers(journal, "fulfil_orders", self.handlers(no_shipping))
+        before = len(self.world())
+        self.assertGreater(before, 0)
+        self.assertEqual([action for _, action in self.world()], self.recorded(journal))
+        self.assertEqual(len(run_with_handlers(journal, "fulfil_orders", self.handlers())), 6 - before)
+
+    def test_reaching_the_search_limit_still_names_the_failures(self):
+        self.make_room()
+        journal = self.open()
+        limit = plan(self.domain, self.seed, "fulfil_orders").states_examined
+        with (
+            mock.patch("intent_runtime.runtime.plan", side_effect=self.limited(limit)),
+            self.assertRaisesRegex(SearchLimit, r"examined states, looking for .*(\n.*)*north is closed"),
+        ):
+            run_with_handlers(journal, "fulfil_orders", self.handlers(self.refuse("north")))
+
+    def limited(self, limit):
+        def limited_plan(*args, exclude=(), **options):
+            return plan(*args[:3], limit if not exclude else 1, exclude=exclude, **options)
+
+        return limited_plan
 
 
 class OneAtATimeTests(EffectsTestCase):
@@ -341,8 +431,13 @@ class OneAtATimeTests(EffectsTestCase):
 class CrashTests(EffectsTestCase):
     """Kill the process before every database statement and around every real effect, then recover."""
 
+    def setUp(self):
+        super().setUp()
+        self.make_room()
+
     def modes(self):
         return {
+            "refused": self.handlers(self.refuse("north"), check=self.look),
             "person": self.handlers(),
             "check": self.handlers(check=self.look),
             "idempotent": self.handlers(idempotent=True),

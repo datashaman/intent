@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .language import DomainError, require
-from .runtime import Action, Attempt, Journal, Outcome, run, transition
+from .runtime import Action, Attempt, Journal, Outcome, StepFailed, run, transition
 
 
 class NotDone(Exception):
@@ -23,14 +23,6 @@ class NotDone(Exception):
 
 class Unclear(Exception):
     """Raise this from a handler when the step may or may not have happened. Any other exception means the same."""
-
-
-class StepFailed(DomainError):
-    """A real step did not happen. The state is unchanged."""
-
-    def __init__(self, attempt: Attempt, reason: str | None):
-        super().__init__(f"{attempt.action} was not done: {reason or 'no reason given'}")
-        self.attempt = attempt
 
 
 class Unsettled(DomainError):
@@ -92,7 +84,7 @@ LET_GO = 1.0  # seconds to wait for processes that were just killed to disappear
 
 def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, Handler], **options) -> list[Action]:
     """Like run, but does each action for real. Returns the actions committed, including one left open by an
-    earlier run that turned out to be done. Raises StepFailed or Unsettled if it cannot go on."""
+    earlier run that turned out to be done. Raises Blocked or Unsettled if it cannot go on."""
     capabilities = set(journal.domain.capabilities)
     missing, unknown = sorted(capabilities - set(handlers)), sorted(set(handlers) - capabilities)
     require(not missing, f"No handler for: {', '.join(missing)}")
@@ -118,7 +110,7 @@ def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, H
                 if outcome is Outcome.DONE:
                     return revision + 1
                 if retries >= handler.retries:
-                    raise StepFailed(attempt, error)
+                    raise StepFailed(action, error)
                 time.sleep(RETRY_DELAY * 2**retries)
                 retries += 1
 

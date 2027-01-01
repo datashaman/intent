@@ -118,6 +118,7 @@ def main() -> int:
                 }
             elif args.command == "run":
                 options = {"max_states": args.max_states, "solver": args.solver, "time_limit": args.time_limit}
+                earlier = len(journal.attempts())
                 if args.handlers:
                     committed = run_with_handlers(journal, args.objective, load_handlers(args.handlers), **options)
                 else:
@@ -128,6 +129,11 @@ def main() -> int:
                     "objective": args.objective,
                     "achieved": achieved(domain, state, args.objective),
                     "executed": [str(a) for a in committed],
+                    "failed": [
+                        {"action": str(a.action), "error": a.error}
+                        for a in journal.attempts()[earlier:]
+                        if a.outcome is Outcome.NOT_DONE
+                    ],
                     "evaluations": evaluations(domain, state),
                 }
             elif args.command == "analyse":

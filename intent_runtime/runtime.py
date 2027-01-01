@@ -10,7 +10,7 @@ import json
 import sqlite3
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -62,6 +62,22 @@ class SearchLimit(DomainError):
 
 class Conflict(DomainError):
     """The state revision changed since planning."""
+
+
+class StepFailed(DomainError):
+    """A real step did not happen. The state is unchanged."""
+
+    def __init__(self, action: Action, reason: str | None):
+        super().__init__(f"{action} was not done: {reason or 'no reason given'}")
+        self.action = action
+
+
+class Blocked(NoPlan):
+    """No legal plan exists without the steps that failed in this run."""
+
+    def __init__(self, message: str, failures: Collection[StepFailed]):
+        super().__init__(message)
+        self.failures = tuple(failures)
 
 
 def canonical(state: State) -> str:
@@ -234,12 +250,14 @@ def plan(
     reduce: bool = True,
     solver: str = "builtin",
     time_limit: float = 60,
+    exclude: Collection[Action] = (),
 ) -> Plan:
-    """Shortest legal plan. Every step is a checked, legal transition.
+    """Shortest legal plan. Every step is a checked, legal transition, and none is in ``exclude``.
 
     The methods, in the order they are tried:
 
-    - ``clingo``, only with ``solver="clingo"``: gives fill domains to that solver (see solve_fills).
+    - ``clingo``, only with ``solver="clingo"`` and nothing to exclude: gives fill domains to that solver
+      (see solve_fills).
     - ``fill-order``: in a fill domain (see fill_order), tries goal fields in one fixed order, depth-first.
       Fills can depend on each other, so this may miss plans; if it finds none, the next method decides.
     - ``independence``: breadth-first, skipping redundant orderings of independent actions (see
@@ -253,7 +271,7 @@ def plan(
     require(time_limit > 0, "Time limit must be positive")
     examined = 0
     fillers = fill_order(domain, objective)
-    if solver == "clingo" and fillers is not None:
+    if solver == "clingo" and fillers is not None and not exclude:
         solved = solve_fills(domain, start, objective, fillers, time_limit)
         if solved is not None:
             return solved
@@ -264,8 +282,11 @@ def plan(
         except Rejected:
             return None
 
+    def allowed(candidates):
+        return (action for action in candidates if action not in exclude)
+
     def legal(state: State, candidates):
-        return [(action, after) for action in candidates if (after := attempt(state, action)) is not None]
+        return [(action, after) for action in allowed(candidates) if (after := attempt(state, action)) is not None]
 
     if not reduce:
         return search(domain, start, objective, max_states, lambda state: legal(state, actions(domain, state)))
@@ -279,7 +300,7 @@ def plan(
             return replace(found, method="fill-order")
         except NoPlan as exc:
             examined = exc.states_examined
-    independence = Independence(domain, start, objective, actions(domain, start))
+    independence = Independence(domain, start, objective, allowed(actions(domain, start)))
 
     def independent(state: State):
         return independence.successors(state, lambda action: attempt(state, action))
@@ -711,23 +732,37 @@ def run(
     """Resume from durable state and replan after concurrent modifications.
 
     ``execute`` carries out one action at the given revision and returns the new one. By default actions are
-    only recorded; see effects.run_with_handlers for doing real work.
+    only recorded; see effects.run_with_handlers for doing real work. If it raises StepFailed, that action is
+    ruled out for the rest of this run and the planner looks for another way; if there is none, this raises
+    Blocked.
     """
     execute = execute or journal.commit
     committed = []
     conflicts = 0
+    failures: dict[Action, StepFailed] = {}
     while True:
         revision, state = journal.snapshot()
-        proposed = plan(journal.domain, state, objective, max_states, solver=solver, time_limit=time_limit)
+        try:
+            proposed = plan(
+                journal.domain, state, objective, max_states, solver=solver, time_limit=time_limit, exclude=failures
+            )
+        except (NoPlan, SearchLimit) as exc:
+            if not failures:
+                raise
+            reasons = "".join(f"\n- {failure}" for failure in failures.values())
+            if isinstance(exc, SearchLimit):
+                raise SearchLimit(f"{exc}, looking for a way without the steps that failed:{reasons}") from exc
+            raise Blocked(f"No legal plan without the steps that failed:{reasons}", failures.values()) from exc
         if not proposed.actions:
             return committed
         try:
             for action in proposed.actions:
                 revision = execute(action, revision)
                 committed.append(action)
+        except StepFailed as failure:
+            failures[failure.action] = failure
         except Conflict:
             conflicts += 1
             if conflicts > max_conflicts:
                 raise
-            continue
         # Recheck from the database rather than assuming success.

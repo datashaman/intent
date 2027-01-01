@@ -397,6 +397,7 @@ An action is **legal** in `S` if these steps complete without raising.
 - The objective is tested when a state is taken off the queue (or stack). If `S` already satisfies it, the plan is empty.
 - Plans are optimal in **number of actions** only. Among equally short plans, the one found first is returned. Enumeration order is fixed, so planning is deterministic.
 - `max_states` (default 10 000) bounds the number of states examined by each search. Reaching it raises `SearchLimit`, which does **not** mean no plan exists. Exhausting the breadth-first search raises `NoPlan`, which means no plan exists.
+- `exclude` is a set of actions that the plan must not use; `NoPlan` then only means that there is no plan without them.
 - The result's `method` says how the plan was found: `fill-order`, `clingo`, `independence` or `full`.
 - The shortcuts below never change whether a plan exists or how long it is. They can change which of several equally short plans is returned, and how many states are examined before `max_states` applies.
 
@@ -416,7 +417,7 @@ Preconditions and invariants can make fills depend on each other, so the fixed o
 
 #### 9.1.2 Optional solver
 
-With `solver="clingo"` (`--solver clingo` on the command line), a fill domain is first given to the [clingo](https://potassco.org/clingo/) answer set solver. This needs the optional `clingo` package (the `solver` extra); without it, using the solver on a fill domain raises `DomainError`. Domains that are not fill domains always use the built-in planner.
+With `solver="clingo"` (`--solver clingo` on the command line), a fill domain is first given to the [clingo](https://potassco.org/clingo/) answer set solver. This needs the optional `clingo` package (the `solver` extra); without it, using the solver on a fill domain raises `DomainError`. Domains that are not fill domains, and searches that exclude actions, always use the built-in planner.
 
 clingo is asked for any **finished state**: one where every goal field is filled by an action and every invariant holds. Preconditions that read goal fields depend on the order of actions, so they are left out at this stage, which can only make more states look possible.
 
@@ -461,7 +462,8 @@ Rules:
 1. Read the current revision and state.
 2. Plan. If the plan is empty, stop and return the committed actions.
 3. Commit each planned action in turn, with the revision from the previous commit.
-4. On `Conflict`, go back to step 1. After more than `max_conflicts` (default 3) conflicts, re-raise it.
+4. If an action fails ([§9.4](#94-real-steps)), rule it out for the rest of the run and go back to step 1.
+5. On `Conflict`, go back to step 1. After more than `max_conflicts` (default 3) conflicts, re-raise it.
 
 Running an objective that already holds commits nothing. A run interrupted part-way can be resumed by running the same objective again.
 
@@ -493,7 +495,9 @@ If a process started by the handler is still running after anything but done, no
 
 A step that is not `idempotent` is therefore never performed again unless it is known not to have happened. An attempt that was not done is never reopened; trying the action again is a new attempt with a new key.
 
-**After a step that was not done**, it is tried again up to `retries` times (default 0), after 1 second, then 2, then 4, and so on. Then the run raises `StepFailed`. An unknown step is never retried this way.
+**After a step that was not done**, it is tried again up to `retries` times (default 0), after 1 second, then 2, then 4, and so on. An unknown step is never retried this way.
+
+After the last try, that action (the capability with those exact records) is **ruled out for the rest of the run**, and the run plans again from the current state without it. If it finds no plan, it raises `Blocked`, which lists every step that failed. Work done before that stays done. Nothing is ruled out in the next run.
 
 **One step at a time.**
 
@@ -532,7 +536,7 @@ Commands run in the directory of the handlers file. They get a JSON object on st
 - What the command prints is not shown. After anything but done, the last part of it (up to 4,096 characters, with the reason) is kept in the attempt. It can contain secrets.
 - The command inherits the lock, so a program it leaves running keeps the database `Busy`. To leave one running on purpose, close the file descriptor in `INTENT_LOCK_FD` for it.
 
-`intent attempts` lists all attempts; the `outcome` of an open one is `null`. `intent resolve ID done` or `intent resolve ID not-done` settles an open one. A run that stops with `Unsettled` exits with code 3, and with 1 for any other error.
+`intent attempts` lists all attempts; the `outcome` of an open one is `null`. `intent resolve ID done` or `intent resolve ID not-done` settles an open one. A run that stops with `Unsettled` exits with code 3, and with 1 for any other error. The result of `intent run` lists steps that were not done under `failed`, even if it found another way.
 
 ### 9.5 Analysis
 
@@ -571,7 +575,8 @@ All errors derive from `DomainError` (itself a `ValueError`):
 | `NoPlan` | The reachable state graph was exhausted without meeting the objective |
 | `SearchLimit` | The search bound was reached; impossibility is not established |
 | `Conflict` | The stored revision changed between planning and commit |
-| `StepFailed` | A real step was not done ([§9.4](#94-real-steps)) |
+| `StepFailed` | A real step was not done ([§9.4](#94-real-steps)). `run` handles this itself by planning around it |
+| `Blocked` | A kind of `NoPlan`: there is no plan without the steps that failed in this run |
 | `Unsettled` | A real step may or may not have happened, and a person has to find out |
 | `Busy` | Another run with handlers, or a process it started, is still working on the database |
 

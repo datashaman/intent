@@ -10,9 +10,9 @@ from unittest import mock
 
 from intent_runtime import commands, effects
 from intent_runtime.commands import load_handlers
-from intent_runtime.effects import Busy, StepFailed, Unsettled, run_with_handlers
+from intent_runtime.effects import Busy, Unsettled, run_with_handlers
 from intent_runtime.language import DomainError
-from intent_runtime.runtime import Outcome
+from intent_runtime.runtime import Blocked, Outcome
 
 from .test_effects import EffectsTestCase
 from .test_runtime import ROOT
@@ -77,7 +77,7 @@ class CommandTests(CommandsTestCase):
         self.script("fail", "print('out of stock'); sys.exit(4)")
         self.script("die", "os.kill(os.getpid(), signal.SIGKILL)")
         self.script("sleep", "print('waiting', flush=True); time.sleep(60)")
-        not_done, unknown = (StepFailed, Outcome.NOT_DONE), (Unsettled, None)
+        not_done, unknown = (Blocked, Outcome.NOT_DONE), (Unsettled, None)
         for settings, (error, outcome), reason in (
             ('command = ["./fail"]', unknown, "exit code 4: out of stock"),
             ('command = ["./fail"]\nfailure = "not-done"', not_done, "exit code 4: out of stock"),
@@ -144,7 +144,7 @@ class CommandTests(CommandsTestCase):
         journal, attempt = self.run_reserve('command = ["./lost"]\ncheck = ["./look"]')
         self.assertEqual((attempt.outcome, attempt.settled_by), (Outcome.DONE, "check"))
         self.assertEqual([action for _, action in self.world()], self.recorded(journal))
-        _, attempt = self.run_reserve('command = ["./never"]\ncheck = ["./look"]', StepFailed)
+        _, attempt = self.run_reserve('command = ["./never"]\ncheck = ["./look"]', Blocked)
         self.assertEqual((attempt.outcome, attempt.settled_by), (Outcome.NOT_DONE, "check"))
         for body in (
             "",
@@ -169,7 +169,7 @@ class CommandTests(CommandsTestCase):
         self.assertEqual([key for key, _ in self.world()], [a.key for a in journal.attempts()])
         self.assertEqual(len(dict(self.world())), 4)
         with mock.patch.object(effects, "time", clock):
-            journal, _ = self.run_reserve(settings + "1", StepFailed)
+            journal, _ = self.run_reserve(settings + "1", Blocked)
         self.assertEqual(len(journal.attempts()), 2)
 
     def test_an_unclear_step_is_never_retried(self):
@@ -239,6 +239,22 @@ class CommandLineTests(CommandsTestCase):
         result = self.intent("run", "fulfil_orders", *handlers)
         self.assertEqual((result["achieved"], result["revision"], len(result["executed"])), (True, 6, 3))
         self.assertEqual([action for _, action in self.world()], [a["action"] for a in self.intent("attempts")])
+
+    def test_failures_are_reported_whether_or_not_there_is_another_way(self):
+        self.script("no", "print('closed', file=sys.stderr); sys.exit(1)")
+        self.load('command = ["./no"]\nfailure = "not-done"')
+        stopped = self.intent("run", "fulfil_orders", "--handlers", str(self.file), code=1)
+        self.assertIn("\n- reserve(order=A-small, stock=south) was not done: exit code 1: closed", stopped)
+
+        self.make_room()
+        seed = self.directory / "seed.json"
+        seed.write_text(json.dumps(self.seed))
+        self.db = self.directory / "room.db"
+        self.script("south", "sys.exit(1) if step['bindings']['stock'] == 'north' else record()")
+        self.load('command = ["./south"]\nfailure = "not-done"')
+        result = self.intent("--seed", str(seed), "run", "fulfil_orders", "--handlers", str(self.file))
+        self.assertEqual((result["achieved"], len(result["executed"])), (True, 6))
+        self.assertEqual(result["failed"][0], {"action": "reserve(order=A-small, stock=north)", "error": "exit code 1"})
 
     def test_ctrl_c_stops_the_command_and_leaves_the_step_open(self):
         self.script("slow", "open('started', 'w').close(); time.sleep(60); record()")

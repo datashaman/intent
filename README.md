@@ -240,6 +240,8 @@ python -m intent_runtime --db real.db attempts
 
 Each command gets the step as JSON on standard input. Exit code 0 means done, and only then is the new state recorded. Every step is written down before it starts, so a crash cannot lose track of it.
 
+If a step certainly did not happen, Intent looks for another legal way to reach the objective without it, such as filling the order from the other warehouse. If there is none, it stops and lists what failed.
+
 If it is unclear whether a step happened, for example because it timed out, Intent uses `check` to find out. Without one it stops with exit code 3, until you look and run `intent resolve ID done` or `intent resolve ID not-done`. It never repeats such a step by itself unless you set `idempotent = true`.
 
 This needs Linux or macOS. Don't use v0.2.0 on a database that has done real work: it would mark steps as done without doing them. [SPEC §9.4](SPEC.md#94-real-steps) has the details.
@@ -262,4 +264,4 @@ This is a small-state research prototype, not a production workflow engine.
 - No LLM integration; the eventual role of an LLM would be proposing objectives/plans or translating user intent, not executing unchecked transitions.
 - No general simulation of concurrent, irreversible or nondeterministic effects. Effects are predictions; values observed from a real step cannot be recorded yet.
 
-Next: when a real step fails, look for another way to reach the objective instead of stopping (stage 3 in [DESIGN-v0.3.md](DESIGN-v0.3.md)).
+Next: a complete example with real commands (stage 4 in [DESIGN-v0.3.md](DESIGN-v0.3.md)).
