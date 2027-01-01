@@ -594,12 +594,12 @@ returns = { "order.tracking" = "shipments.0.number" }
 | `constants` | Arguments with a fixed value |
 | `returns` | For each value the capability returns, where it is in the answer. All of them are required, except in a `check` |
 | `found` | Only in a `check`, and required there unless it has `contains_key`. Where in the answer the list of what it found is |
-| `contains_key` | Only in a `check`. `true` if only what contains the step's key counts; default `false`. *New since v0.6* |
-| `empty` | Only in a `check` with `found`. What an empty list means: `"not-done"` (default), or `"unknown"` if the tool may not find new things at once. *New since v0.6* |
+| `contains_key` | Only in a `check`. `true` if only what contains the step's key counts; default `false`. *New in v0.7* |
+| `empty` | Only in a `check` with `found`. What an empty list means: `"not-done"` (default), or `"unknown"` if the tool may not find new things at once. *New in v0.7* |
 
 `timeout`, `failure`, `check`, `idempotent`, `read_only` and `retries` are as in §9.4.1. The timeout covers everything from starting the server. `check` is a command, or a table with the settings above; its `server` may be left out if the step has one. A command can also have such a table as its `check`.
 
-**Combined values** (*new since v0.6*). An argument can also be:
+**Combined values** (*new in v0.7*). An argument can also be:
 
 - a **text** with names in braces, such as `"{note.title} (ref {key})"`. Each is replaced with its value: integers in decimal, and booleans as `true` or `false`. `{{` and `}}` stand for `{` and `}`. The result is always text, so `"order.quantity"` may send `2` while `"{order.quantity}"` sends `"2"`. If one of the values is null, the step is not done, and the tool is not called.
 - a **list or table**, such as `["note.file"]` or `[{ path = "note.file", content = "{note.title}" }]`. The values in it follow the same rules. It can't be empty.
