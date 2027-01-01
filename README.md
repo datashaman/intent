@@ -30,7 +30,7 @@ python -m intent_runtime check examples/*.intent
 - **free**: several orders work and none fails, so a dependency graph would do;
 - **constrained**: some legal actions make the objective unreachable, so it needs planning. The dead ends are listed.
 
-`fulfil_orders` is constrained: reserving the small order from north first is legal but fatal. `publish_approved` is forced (review, then publish). See [SPEC.md §9.4](SPEC.md#94-analysis).
+`fulfil_orders` is constrained: reserving the small order from north first is legal but fatal. `publish_approved` is forced (review, then publish). See [SPEC.md §9.5](SPEC.md#95-analysis).
 
 Optionally, `pip install -e .` (in a virtualenv) also installs an `intent` command that is the same as `python -m intent_runtime`. `--spec` defaults to `examples/fulfilment.intent`, and `--seed` defaults to the file next to the spec with `.intent` replaced by `.seed.json`, so `--spec examples/publishing.intent` is enough to run the publishing example. `intent --version` prints the version. Generated `*.db` files are git-ignored.
 
@@ -225,10 +225,10 @@ The planner is deterministic and minimises the **number of actions**, not financ
 
 This is a small-state research prototype, not a production workflow engine.
 
-- No external side effects, authorization, timers, durable objective scheduling, human tasks, entity creation/deletion, or distributed transactions.
+- No authorization, timers, durable objective scheduling, human tasks, entity creation/deletion, or distributed transactions.
 - Search is exhaustive within its stated bound and will not scale to large real-world domains as written.
 - No optimizer for cost, risk, priority or time; all actions have equal cost.
 - No LLM integration; the eventual role of an LLM would be proposing objectives/plans or translating user intent, not executing unchecked transitions.
-- No general simulation of concurrent, irreversible or nondeterministic effects. A production capability contract would separate predicted effects from observed effects and introduce explicit compensation and idempotency.
+- No general simulation of concurrent, irreversible or nondeterministic effects. Effects are predictions; values observed from a real step cannot be recorded yet.
 
-The next useful step is externally executable capabilities, preserving the contract/verification boundary throughout.
+Capabilities can do real work through Python handlers, which is new and not in the command line yet: see [SPEC §9.4](SPEC.md#94-real-steps) for how it behaves and [DESIGN-v0.3.md](DESIGN-v0.3.md) for why and what comes next.

@@ -4,6 +4,7 @@ __pycache__/
 .venv/
 .pytest_cache/
 *.db
+*.db.lock
 *.db-journal
 *.egg-info/
 build/

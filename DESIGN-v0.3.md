@@ -1,6 +1,6 @@
 # Design: capabilities that do real work (v0.3)
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. Stage 1 is built, as a Python API; [SPEC §9.4](SPEC.md#94-real-steps) describes it exactly.
 
 ## 1. The problem
 
@@ -83,14 +83,14 @@ Treating "unknown" as "failed" is the usual mistake: a payment request that time
 In this order:
 
 1. **Ask the real system**, if the handler has a `check` command. It answers done, not done, or still unknown.
-2. **Repeat the step**, only if the handler says `idempotent = true`. The same `key` is sent, so the other system can recognise the repeat.
+2. **Repeat the step**, only if the handler says `idempotent = true`. The same `key` is sent, so the other system can recognise the repeat. If the repeat fails, the outcome is still unknown, even if the repeat itself was "not done": being unable to connect now says nothing about the first try.
 3. **Ask a person.** The run stops and names the attempt. Someone finds out what happened and runs `intent resolve 42 done` or `intent resolve 42 not-done`.
 
 The same steps apply at the start of the next run if the last one crashed.
 
 **What this guarantees.** By default, a step is never repeated unless it is known not to have happened. With `idempotent = true` it may be repeated, and it is up to the other system to ignore the repeat. "Exactly once" is not possible without that system's help, and we should not claim it.
 
-The `key` is made from a random database ID, the revision and the action. It stays the same when repeating after "unknown". It changes after "not done", because some APIs replay the earlier failure for a key they have seen.
+The `key` is random and saved with the attempt before the step starts. (An earlier draft built it from the database ID, revision and action. Two copies of a database would then have shared keys, and the other system would have ignored the second copy's steps as repeats.) It stays the same when repeating after "unknown". It changes after "not done", because some APIs replay the earlier failure for a key they have seen.
 
 ## 6. When a step fails
 

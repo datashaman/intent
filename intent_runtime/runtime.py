@@ -8,8 +8,12 @@ import hashlib
 import itertools
 import json
 import sqlite3
+import uuid
 from collections import deque
+from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -459,6 +463,49 @@ def analyse(domain: Domain, start: State, objective: str, max_states: int = 1000
     )
 
 
+class Outcome(StrEnum):
+    """What became of a real step. UNKNOWN means it may or may not have happened."""
+
+    DONE = "done"
+    NOT_DONE = "not done"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """One real step, recorded before it starts. It stays open until it is known to be done or not done."""
+
+    id: int
+    key: str  # sent to the handler; the same for every try of this attempt, and unique to it
+    revision: int  # the state it starts from, which cannot change while the attempt is open
+    action: Action
+    outcome: Outcome | None  # None while open
+    tries: int
+    started_at: str
+    ended_at: str | None  # when the handler last returned; None while it runs, or if the runtime died first
+    settled_by: str | None  # "handler", "check", "repeat" or "person"
+    error: str | None
+
+
+ERROR_LIMIT = 4096  # characters of error output kept per attempt
+
+# The index allows one open attempt at a time. The trigger freezes the state while there is one, so what the
+# attempt predicted still holds when it ends; being in the database, it also stops versions of Intent that
+# do not know about attempts.
+ATTEMPTS_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS attempts (
+        id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL,
+        capability TEXT NOT NULL, bindings TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 1,
+        started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, ended_at TEXT,
+        outcome TEXT CHECK(outcome IN ('done', 'not done')), settled_by TEXT, error TEXT
+    )""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS one_open_attempt ON attempts(outcome IS NULL) WHERE outcome IS NULL",
+    """CREATE TRIGGER IF NOT EXISTS open_attempt_freezes_state BEFORE UPDATE ON runtime_state
+    WHEN EXISTS (SELECT 1 FROM attempts WHERE outcome IS NULL)
+    BEGIN SELECT RAISE(ABORT, 'a real step is in progress, or its outcome is not known yet'); END""",
+)
+
+
 class Journal:
     """Stores a snapshot and an append-only event per committed transition."""
 
@@ -485,17 +532,23 @@ class Journal:
                 committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
         """)
-        self.connection.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction():
             row = self.connection.execute("SELECT spec_hash FROM runtime_state WHERE singleton=1").fetchone()
             if row is None:
                 validate_state(domain, seed)
                 self.connection.execute("INSERT INTO runtime_state VALUES(1, ?, 0, ?)", (digest, canonical(seed)))
             else:
                 require(row[0] == digest, "Database belongs to a different specification; use a new database")
+
+    @contextmanager
+    def _transaction(self):
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield
             self.connection.execute("COMMIT")
         except BaseException:
-            self.connection.execute("ROLLBACK")
+            if self.connection.in_transaction:  # SQLite ends it by itself on some errors, such as a full disk
+                self.connection.execute("ROLLBACK")
             raise
 
     def snapshot(self) -> tuple[int, State]:
@@ -504,27 +557,114 @@ class Journal:
         ).fetchone()
         return revision, json.loads(state)
 
-    def commit(self, action: Action, expected_revision: int) -> int:
-        self.connection.execute("BEGIN IMMEDIATE")
-        try:
-            revision, state = self.snapshot()
-            if revision != expected_revision:
-                raise Conflict(f"Expected revision {expected_revision}, found {revision}")
-            new_state, changes = transition(self.domain, state, action)
-            cap = self.domain.capabilities[action.capability]
-            revision += 1
-            self.connection.execute(
-                "UPDATE runtime_state SET revision=?, state=? WHERE singleton=1", (revision, canonical(new_state))
+    def _check_revision(self, expected_revision: int) -> State:
+        revision, state = self.snapshot()
+        if revision != expected_revision:
+            raise Conflict(f"Expected revision {expected_revision}, found {revision}")
+        return state
+
+    def _apply(self, action: Action, expected_revision: int) -> int:
+        """Write the action's new state and event. Only call this inside a transaction."""
+        new_state, changes = transition(self.domain, self._check_revision(expected_revision), action)
+        revision = expected_revision + 1
+        self.connection.execute(
+            "UPDATE runtime_state SET revision=?, state=? WHERE singleton=1", (revision, canonical(new_state))
+        )
+        self.connection.execute(
+            "INSERT INTO events(revision,name,capability,bindings,changes) VALUES (?,?,?,?,?)",
+            (
+                revision,
+                self.domain.capabilities[action.capability].event,
+                action.capability,
+                json.dumps(dict(action.bindings)),
+                json.dumps(changes),
+            ),
+        )
+        return revision
+
+    def commit(self, action: Action, expected_revision: int, record_only: bool = False) -> int:
+        """Record an action without doing anything real. Once a database has had real steps, that would mark
+        work as done that was not, so it then takes ``record_only=True`` to say it is intended."""
+        with self._transaction():
+            require(
+                record_only or not self.has_real_steps(),
+                "This database is used for real steps; run it with its handlers, or work would be marked as done "
+                "without being done",
             )
+            return self._apply(action, expected_revision)
+
+    def has_real_steps(self) -> bool:
+        """Whether this database has ever been run with handlers."""
+        query = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'"
+        return self.connection.execute(query).fetchone() is not None
+
+    def allow_real_steps(self) -> None:
+        """Prepare the database for real steps. This is permanent; see commit."""
+        # An attempt must survive a power cut once its step starts. SQLite's default can lose the last commit.
+        self.connection.execute("PRAGMA synchronous=EXTRA")
+        with self._transaction():
+            for statement in ATTEMPTS_SCHEMA:
+                self.connection.execute(statement)
+
+    def start(self, action: Action, expected_revision: int) -> Attempt:
+        """Record that a real step is about to start. The action must be legal."""
+        with self._transaction():
+            transition(self.domain, self._check_revision(expected_revision), action)
             self.connection.execute(
-                "INSERT INTO events(revision,name,capability,bindings,changes) VALUES (?,?,?,?,?)",
-                (revision, cap.event, action.capability, json.dumps(dict(action.bindings)), json.dumps(changes)),
+                "INSERT INTO attempts(key,revision,capability,bindings) VALUES (?,?,?,?)",
+                (str(uuid.uuid4()), expected_revision, action.capability, json.dumps(dict(action.bindings))),
             )
-            self.connection.execute("COMMIT")
-            return revision
-        except BaseException:
-            self.connection.execute("ROLLBACK")
-            raise
+        return self.open_attempt()
+
+    def retry(self, attempt: Attempt) -> None:
+        """Record that an open attempt is about to be tried again, with the same key."""
+        self._update_open(attempt, "tries=tries+1, ended_at=NULL")
+
+    def unclear(self, attempt: Attempt, error: str) -> None:
+        """Record that the handler ended without showing whether the step happened. The attempt stays open."""
+        self._update_open(attempt, "ended_at=CURRENT_TIMESTAMP, error=?", error[-ERROR_LIMIT:])
+
+    def settle(self, attempt: Attempt, outcome: Outcome, settled_by: str, error: str | None = None) -> None:
+        """Close an attempt. If the step was done, commit its predicted state and event at the same time."""
+        require(outcome in (Outcome.DONE, Outcome.NOT_DONE), "An attempt can only be settled as done or not done")
+        with self._transaction():
+            self._update_open(
+                attempt,
+                "outcome=?, settled_by=?, ended_at=COALESCE(ended_at, CURRENT_TIMESTAMP), error=COALESCE(?, error)",
+                outcome.value,
+                settled_by,
+                error and error[-ERROR_LIMIT:],
+            )
+            if outcome is Outcome.DONE:
+                self._apply(attempt.action, attempt.revision)
+
+    def _update_open(self, attempt: Attempt, assignments: str, *values: str | None) -> None:
+        updated = self.connection.execute(
+            f"UPDATE attempts SET {assignments} WHERE id=? AND outcome IS NULL", (*values, attempt.id)
+        )
+        require(updated.rowcount == 1, f"Attempt {attempt.id} is not open")
+
+    def open_attempt(self) -> Attempt | None:
+        return next((attempt for attempt in self.attempts() if attempt.outcome is None), None)
+
+    def attempts(self) -> list[Attempt]:
+        if not self.has_real_steps():
+            return []
+        rows = self.connection.execute(
+            "SELECT id,key,revision,capability,bindings,outcome,tries,started_at,ended_at,settled_by,error "
+            "FROM attempts ORDER BY id"
+        )
+        return [
+            Attempt(
+                attempt_id,
+                key,
+                revision,
+                Action(capability, tuple(json.loads(bindings).items())),
+                Outcome(outcome) if outcome else None,
+                *rest,
+            )
+            for attempt_id, key, revision, capability, bindings, outcome, *rest in rows
+        ]
 
     def events(self) -> list[dict[str, Any]]:
         rows = self.connection.execute(
@@ -559,8 +699,14 @@ def run(
     max_conflicts: int = 3,
     solver: str = "builtin",
     time_limit: float = 60,
+    execute: Callable[[Action, int], int] | None = None,
 ) -> list[Action]:
-    """Resume from durable state and replan after concurrent modifications."""
+    """Resume from durable state and replan after concurrent modifications.
+
+    ``execute`` carries out one action at the given revision and returns the new one. By default actions are
+    only recorded; see effects.run_with_handlers for doing real work.
+    """
+    execute = execute or journal.commit
     committed = []
     conflicts = 0
     while True:
@@ -570,7 +716,7 @@ def run(
             return committed
         try:
             for action in proposed.actions:
-                revision = journal.commit(action, revision)
+                revision = execute(action, revision)
                 committed.append(action)
         except Conflict:
             conflicts += 1

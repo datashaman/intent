@@ -465,7 +465,41 @@ Rules:
 
 Running an objective that already holds commits nothing. A run interrupted part-way can be resumed by running the same objective again.
 
-### 9.4 Analysis
+### 9.4 Real steps
+
+*New since v0.2.0, and only available from Python (`intent_runtime.effects`).* `run_with_handlers(journal, objective, handlers)` runs an objective as in [§9.3](#93-running-an-objective), but performs each action for real. The action's effects ([§8](#8-transitions)) are then a prediction, recorded once the step is done.
+
+Every capability MUST have a `Handler` or be marked `RECORD_ONLY`, which commits the action as in §9.2 and does nothing else. This is checked before anything runs.
+
+**Attempts.** For each action with a handler:
+
+1. In one transaction, check the revision and that the action is legal, and insert a row in the `attempts` table. This is durable before the handler starts.
+2. Call the handler, outside any transaction, with a `Step`: the attempt's `key`, the action, the records it is bound to, and the predicted changes.
+3. In one transaction, close the attempt and, if the step was **done**, write the predicted state and its event.
+
+| The handler | Outcome |
+|---|---|
+| returns `None` | done |
+| raises `NotDone` | not done: the state is unchanged and the run raises `StepFailed` |
+| raises anything else, returns anything else, or never returns because the runtime died | unknown: the attempt stays open |
+
+**Settling an unknown outcome.** This happens as soon as the outcome is unknown, or at the start of the next `run_with_handlers` if the last one died. If a process started by the handler is still running, nothing can be concluded yet: the run raises `Busy` and the attempt stays open. Otherwise:
+
+1. If the handler has a `check`, call it. Only the answers done and not done settle the attempt.
+2. Otherwise, if the handler is `idempotent`, perform it once more with the same key. Done settles the attempt. Any other result, **including `NotDone`**, does not, because it says nothing about the earlier try; `check` is then asked once more.
+3. Otherwise raise `Unsettled`. The attempt stays open until `resolve(journal, attempt_id, outcome)` closes it, once a person has found out what happened.
+
+A step that is not `idempotent` is therefore never performed again unless it is known not to have happened. An attempt that was not done is never reopened; trying the action again is a new attempt with a new key.
+
+**One step at a time.**
+
+- There is at most one open attempt, and while there is one a trigger rejects every update of `runtime_state`, including by versions that do not know about attempts.
+- A run holds an exclusive lock (`flock`) on `<database>.lock`; `Busy` is raised if it is taken. A handler that starts a process SHOULD pass it `step.lock_fd`, so that the lock stays taken until that process has ended too. `resolve` takes the same lock.
+- Once a database has been run with handlers, `commit` and `run` without them refuse to record actions, since that would mark work as done that was not. Version 0.2.0 does not know this rule.
+
+Real steps need a database file, and Linux or macOS. The lock only works on one machine, and cannot see work that continues in a remote system or in a process that was not given the lock.
+
+### 9.5 Analysis
 
 `analyse(S, objective, max_states)` reports how much an objective actually needs planning. It answers the question: could the right order have been written down in advance?
 
@@ -491,7 +525,7 @@ The result also contains the number of explored and live states, the number of d
 
 Classification depends on the start state as well as the specification. The same domain can be `forced` from one state and `free` from another, for example when a second article is approved.
 
-### 9.5 Error classes
+### 9.6 Error classes
 
 All errors derive from `DomainError` (itself a `ValueError`):
 
@@ -502,6 +536,9 @@ All errors derive from `DomainError` (itself a `ValueError`):
 | `NoPlan` | The reachable state graph was exhausted without meeting the objective |
 | `SearchLimit` | The search bound was reached; impossibility is not established |
 | `Conflict` | The stored revision changed between planning and commit |
+| `StepFailed` | A real step was not done ([§9.4](#94-real-steps)) |
+| `Unsettled` | A real step may or may not have happened, and a person has to find out |
+| `Busy` | Another run with handlers, or a process it started, is still working on the database |
 
 ## 10. Limitations and out of scope
 
@@ -513,11 +550,11 @@ Deliberate limitations of v0.2:
 4. **No trailing comments.** `#` starts a comment only at the beginning of a line.
 5. **Expressions fit on one line.** Only block quantifiers ([§3.6](#36-predicate-blocks)) span lines.
 
-Out of scope for v0.2 (see the README's "What this does not validate"): entity creation and deletion, external side effects, authorization, timers, human tasks, and action costs or priorities.
+Out of scope for v0.2 (see the README's "What this does not validate"): entity creation and deletion, authorization, timers, human tasks, and action costs or priorities.
 
 ## 11. Conformance
 
-`tests/test_runtime.py` is the executable conformance suite for the behaviour above. Notable cases:
+`tests/test_runtime.py` and `tests/test_effects.py` are the executable conformance suite for the behaviour above. Notable cases:
 
 | Section | Test |
 |---|---|
@@ -537,4 +574,5 @@ Out of scope for v0.2 (see the README's "What this does not validate"): entity c
 | §9.1.3 | `IndependenceTests` |
 | §9.2 | `test_stale_revision_and_failed_transition_have_no_events`, `test_changed_spec_cannot_reuse_old_database` |
 | §9.3 | `test_journal_restart_resumes_and_idempotent_objective` |
-| §9.4 | `AnalysisTests` (one test per classification, plus `test_every_reported_dead_end_is_real`) |
+| §9.4 | `tests/test_effects.py`; `CrashTests` kills the process before every database statement and around every real step |
+| §9.5 | `AnalysisTests` (one test per classification, plus `test_every_reported_dead_end_is_real`) |
