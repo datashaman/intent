@@ -1,0 +1,154 @@
+# Examples
+
+| Example | What it shows |
+|---|---|
+| [Fulfilment](#fulfilment) | Planning around a choice that looks fine but leads nowhere |
+| [Publishing](#publishing) | The same engine in another domain, where the objective is really a script |
+| [Rostering](#rostering) | A realistic problem with many rules and one capability |
+| [Warehouse](#doing-real-work) | Running real commands, including ones that fail |
+
+Run the commands from the project root. They use `intent`, which `pip install -e .` provides; `python3 -m intent_runtime` is the same without installing. Each example needs its own database file.
+
+Each `.intent` file describes a domain, and the `.seed.json` file next to it is the starting state.
+
+## Fulfilment
+
+[fulfilment.intent](fulfilment.intent) has two paid orders, for 2 and 3 widgets, and one unpaid order. The north warehouse has 3 widgets and south has 2.
+
+Giving the small order the north stock is allowed, but then the large order fits nowhere. Intent looks ahead and avoids that:
+
+```sh
+intent --db fulfilment.db plan fulfil_orders
+```
+
+```text
+reserve(order=A-small, stock=south)
+pack(order=A-small)
+ship(order=A-small)
+reserve(order=B-large, stock=north)
+pack(order=B-large)
+ship(order=B-large)
+```
+
+The unpaid order is left alone. Nothing in the spec gives this order of steps; it follows from the rules.
+
+Use `run` in place of `plan` to carry it out, then look at the result:
+
+```sh
+intent --db fulfilment.db run fulfil_orders
+intent --db fulfilment.db status
+intent --db fulfilment.db events
+```
+
+A different objective needs no other changes. This one makes only the two reservations:
+
+```sh
+intent --db reserve.db run reserve_orders
+```
+
+### Does it need planning?
+
+```sh
+intent --db analyse.db analyse fulfil_orders
+```
+
+`analyse` looks at every state that can be reached and says which kind of objective this is:
+
+- **forced**: there is exactly one legal step each time, so it is really a script.
+- **free**: several orders work and none fails, so a dependency graph would do.
+- **constrained**: some legal steps make the objective unreachable, so it needs planning. These steps are listed.
+
+`fulfil_orders` is constrained, because of the small order and the north stock. [SPEC §9.5](../SPEC.md#95-analysis) has the definitions.
+
+## Publishing
+
+[publishing.intent](publishing.intent) reviews and publishes approved articles. It uses the same engine, with no code of its own:
+
+```sh
+intent --spec examples/publishing.intent --db publishing.db run publish_approved
+```
+
+Its objective is **forced**: review, then publish. A plain script would do as well.
+
+## Rostering
+
+[rostering.intent](rostering.intent) fills a three-day roster of six shifts with four workers. The staffing rules are all invariants:
+
+- night shifts need a senior;
+- nobody exceeds their contracted shifts;
+- one shift per person per day;
+- no morning shift straight after a night;
+- approved leave is respected.
+
+There is one capability, `assign(shift, worker)`, and the objective is simply that every shift has a worker.
+
+```sh
+intent --spec examples/rostering.intent --db roster.db run roster_filled
+```
+
+Everyone gets at least one shift. Always taking the first legal assignment would fill five shifts and then get stuck: both seniors have used up their contracts by day 2, so nobody is left for the last night.
+
+To see how many such traps there are, analyse a new database:
+
+```sh
+intent --spec examples/rostering.intent --db roster-analyse.db analyse roster_filled
+```
+
+The objective is **constrained**. Of 940 states that can be reached, 376 are dead ends, and 596 legal assignments lead into them. No first assignment is fatal; the traps start with the second.
+
+For larger rosters, see [performance](../docs/performance.md).
+
+## Doing real work
+
+So far, `run` has only recorded each step. With a handlers file it also runs a command for each one. The [warehouse](warehouse) example does this for the same `fulfilment.intent`, unchanged. Its [handlers.toml](warehouse/handlers.toml) says what to run:
+
+```toml
+[reserve]
+command = ["python3", "warehouse.py", "reserve"]
+failure = "not-done"  # safe here: warehouse.py saves the reservation as the very last thing it does
+
+[pack]
+record_only = true  # nothing to run; only the new status is recorded
+
+[ship]
+command = ["python3", "warehouse.py", "ship"]
+check = ["python3", "warehouse.py", "was-shipped"]  # a failure may have come after the parcel was booked
+timeout = 10
+```
+
+[warehouse.py](warehouse/warehouse.py) is a pretend warehouse that goes wrong in two ways on purpose. North is closed, although Intent's records say it has stock. And the connection drops just after the first parcel is booked.
+
+```sh
+intent --seed examples/warehouse/seed.json --db warehouse.db \
+  run fulfil_orders --handlers examples/warehouse/handlers.toml
+intent --db warehouse.db attempts
+```
+
+Both orders are still shipped. The attempts, in short:
+
+| Attempt | Outcome | What happened |
+|---|---|---|
+| `reserve(order=A-small, stock=north)` | not done | North is closed |
+| `reserve(order=A-small, stock=south)` | done | Intent planned again without the step that failed |
+| `ship(order=A-small)` | done | The connection dropped, but `check` found the parcel was booked, so it was not booked twice |
+| `reserve(order=B-large, stock=north)` | not done | A failure rules out one exact step, so north is asked again for this order |
+| `reserve(order=B-large, stock=south)` | done | |
+| `ship(order=B-large)` | done | |
+
+What "really" happened is in `examples/warehouse/world.json`. To start over, delete that file and `warehouse.db`.
+
+### Writing your own handlers
+
+- Each command gets the step as JSON on standard input. Exit code 0 means it was done, and only then is the new state recorded.
+- **If a step certainly did not happen**, Intent looks for another legal way to reach the objective. If there is none, it stops and lists what failed.
+- **If it is unclear**, for example after a timeout, Intent runs your `check` command. Without one it stops with exit code 3. Find out what happened, then run `intent resolve ID done` or `intent resolve ID not-done`.
+- Such a step is never repeated by itself, unless you set `idempotent = true`.
+- Every step is written down before it starts, so a crash can't lose track of it.
+
+Before you use this for real:
+
+- A handlers file can run any command, so only use one you trust.
+- The output of failed commands is saved in the database, and may contain secrets.
+- Don't use Intent v0.2.0 on a database that has done real work. It would mark steps as done without doing them.
+
+[SPEC §9.4](../SPEC.md#94-real-steps) has the exact rules and every setting. Handlers can also be Python functions; see [effects.py](../intent_runtime/effects.py).

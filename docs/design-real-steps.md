@@ -1,6 +1,6 @@
 # Design: capabilities that do real work (v0.3)
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. All four are built; [SPEC §9.4](SPEC.md#94-real-steps) describes the result exactly, and `examples/warehouse` shows it working.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. All four are built; [SPEC §9.4](../SPEC.md#94-real-steps) describes the result exactly, and the [warehouse example](../examples/README.md#doing-real-work) shows it working.
 
 ## 1. The problem
 
@@ -98,7 +98,7 @@ A failed step leaves the state unchanged, so replanning as we do today would cho
 
 This is where Intent can do better than a script. If the south warehouse refuses a reservation, the planner looks for another legal way to fulfil the order. If there is none, the run stops and reports which failed steps are in the way.
 
-Ruling out actions is safe for the ordering shortcut in v0.2 ([SPEC §9.1.3](SPEC.md#913-independent-actions)), which works for any fixed set of actions. The clingo translation does not support it, so the built-in planner is used once something is ruled out.
+Ruling out actions is safe for the ordering shortcut in v0.2 ([SPEC §9.1.3](../SPEC.md#913-independent-actions)), which works for any fixed set of actions. The clingo translation does not support it, so the built-in planner is used once something is ruled out.
 
 ### Undoing things
 

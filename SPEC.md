@@ -590,7 +590,7 @@ Deliberate limitations of v0.3:
 4. **No trailing comments.** `#` starts a comment only at the beginning of a line.
 5. **Expressions fit on one line.** Only block quantifiers ([§3.6](#36-predicate-blocks)) span lines.
 
-Out of scope for v0.3 (see the README's "What this does not validate"): entity creation and deletion, authorization, timers, human tasks, and action costs or priorities.
+Out of scope for v0.3 (see also the [README](README.md#limits)): entity creation and deletion, authorization, timers, human tasks, and action costs or priorities.
 
 ## 11. Conformance
 

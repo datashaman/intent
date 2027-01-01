@@ -2,7 +2,7 @@
 
 The journal and the outside world cannot change in one atomic step. So each attempt is recorded before its
 handler runs and closed afterwards. If the process dies in between, the open attempt shows that the step may
-or may not have happened, and nothing else runs until that is settled. DESIGN-v0.3.md explains why.
+or may not have happened, and nothing else runs until that is settled. docs/design-real-steps.md explains why.
 """
 
 from __future__ import annotations

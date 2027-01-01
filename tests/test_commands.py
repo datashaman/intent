@@ -83,9 +83,9 @@ class CommandTests(CommandsTestCase):
             ('command = ["./fail"]\nfailure = "not-done"', not_done, "exit code 4: out of stock"),
             ('command = ["./die"]\nfailure = "not-done"', unknown, "killed by signal 9"),
             (
-                'command = ["./sleep"]\nfailure = "not-done"\ntimeout = 0.3',
+                'command = ["./sleep"]\nfailure = "not-done"\ntimeout = 1',
                 unknown,
-                "timed out after 0.3 seconds: waiting",
+                "timed out after 1 seconds: waiting",
             ),
             ('command = ["./missing"]', not_done, "could not start ./missing: No such file or directory"),
         ):
@@ -107,7 +107,7 @@ class CommandTests(CommandsTestCase):
             """,
         )
         with mock.patch.object(commands, "GRACE", 0.2):
-            _, attempt = self.run_reserve('command = ["./stubborn"]\ntimeout = 0.5', Unsettled)
+            _, attempt = self.run_reserve('command = ["./stubborn"]\ntimeout = 1', Unsettled)
         self.assertIn("timed out", attempt.error)
         self.assertFalse((self.directory / "survived").exists())
 
