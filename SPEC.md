@@ -597,6 +597,8 @@ returns = { "order.tracking" = "shipments.0.number" }
 
 `timeout`, `failure`, `check`, `idempotent`, `read_only` and `retries` are as in §9.4.1. The timeout covers everything from starting the server. `check` is a command, or a table with the settings above; its `server` may be left out if the step has one. A command can also have such a table as its `check`.
 
+If a `check` sends `key` to a tool, one of the step's own `arguments` MUST be `key` too (*new in v0.6.1*). Otherwise the check could never find the step, and would say that it was not done. For a step that is a command, this can't be verified, so make sure that it passes on the key.
+
 The **answer** is the structured content of the result, or else its text if that is JSON. A place in it is a path such as `shipments.0.number`, or `.` for the whole answer.
 
 **Before the call**, the server is asked to describe its tools. The step is not done, and the tool not called, if the server:

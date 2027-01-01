@@ -186,6 +186,13 @@ def handler_from(settings: Any, directory: Path) -> Handler:
         server = arguments_from(settings, "server")
         hints = {"readOnlyHint": "read-only"} if read_only else {"idempotentHint": "idempotent"} if idempotent else {}
         tool = tool_from(settings, server, hints)
+        # Such a check would always find nothing, which means "not done", and the step could be done twice.
+        blind = isinstance(check, LookUp) and check.lookup.tool.sends_key and not tool.sends_key
+        require(
+            not blind,
+            f'check looks for the key, but {tool.name} is not given it: add an argument with the value "key", '
+            "or remove the check",
+        )
         beside = check.lookup.tool if isinstance(check, LookUp) and check.lookup.tool.server == server else None
         perform, command = CallTool(tool, directory, timeout, Outcome(failure), beside), (*server, f"tool={tool.name}")
     else:

@@ -30,6 +30,10 @@ class Tool:
     found: str | None = None  # only for a check: where the list of what it found is
     hints: dict[str, str] = field(default_factory=dict)  # hints that must not be false -> what we rely on
 
+    @property
+    def sends_key(self) -> bool:
+        return "key" in self.arguments.values()
+
     def problem(self, tools: list[dict[str, Any]]) -> str | None:
         """What is wrong with this call, going by the server's own description of its tools."""
         tool = next((tool for tool in tools if tool["name"] == self.name), None)

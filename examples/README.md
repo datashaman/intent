@@ -207,7 +207,7 @@ found = "parcels"  # one parcel means that it was shipped, and none that it was 
 returns = { "order.tracking" = "parcels.0.number" }
 ```
 
-`key` is different for each step, and the courier keeps it as the reference. That is how `check` finds the right parcel. If a tool takes no reference, there is no safe way to look, and a person has to settle a lost answer.
+`key` is different for each step, and the courier keeps it as the reference. That is how `check` finds the right parcel. Intent refuses a handlers file where `check` looks for a key that the step doesn't send. If a tool takes no reference, there is no safe way to look, and a person has to settle a lost answer.
 
 Run it from the project root as before. Delete `examples/warehouse/world.json` first and use a new database, to start over:
 
@@ -226,6 +226,7 @@ The steps are the same as above. In the handlers file you can mix commands and t
 - **If it is unclear**, for example after a timeout, Intent runs your `check` command. Without one it stops with exit code 3. Find out what happened, then run `intent resolve ID done` or `intent resolve ID not-done`.
 - Such a step is never repeated by itself, unless you set `idempotent = true`.
 - **If a command only looks at something**, such as running tests or waiting for a build, set `read_only = true`. It can then always be run again, so it never needs a `check` or a person. `read_only` and `idempotent` mean what `readOnlyHint` and `idempotentHint` mean for MCP tools, but Intent relies on them, so they have to be true.
+- **If `check` looks for the key**, your command has to pass the key on (`key` in the step, or `INTENT_KEY`). Otherwise `check` never finds anything, and Intent would do the step again. Intent can only see this mistake for MCP tools.
 - Every step is written down before it starts, so a crash can't lose track of it.
 
 Before you use this for real:

@@ -179,7 +179,7 @@ class ToolTests(ToolsTestCase):
     def test_mistakes_are_found_before_the_tool_is_called(self):
         for old, new, says in (
             ('"book"', '"boook"', "has no tool 'boook', only: book, search"),
-            ('reference = "key", order', "order", "'book' also needs: reference"),
+            ('reference = "key"', 'order_id = "key"', "'book' also needs: reference"),
             ("then =", "thne =", "'book' has no argument 'thne'"),
             ('tool = "search"', 'tool = "find"', "has no tool 'find'"),
             ('{ reference = "key" }', '{ refrence = "key" }', "'search' has no argument 'refrence'"),
@@ -200,6 +200,33 @@ class ToolTests(ToolsTestCase):
             return text
 
         return changed
+
+    def test_a_check_cannot_look_for_a_key_that_was_not_sent(self):
+        """It would never find anything, and a step that was done would count as not done."""
+        file = self.directory / "handlers.toml"
+        server = json.dumps([sys.executable, str(SERVER), "real"])
+        key, order = '{ reference = "key" }', '{ reference = "order.id" }'
+
+        def load(step, check, kind=f"server = {server}\ntool = 'book'", other=""):
+            arguments = f"arguments = {step}" if step else ""
+            file.write_text(
+                f"[reserve]\n{kind}\n{arguments}\nidempotent = true\n"
+                f"[reserve.check]\n{other}\ntool = 'search'\narguments = {check}\nfound = 'parcels'\n"
+            )
+            return load_handlers(file, self.domain)
+
+        for step in (order, "", '{ reference = "order.id", note = "order.sku" }'):
+            for other in ("", 'server = ["elsewhere"]'):
+                with (
+                    self.subTest(step, other=other),
+                    self.assertRaisesRegex(DomainError, "reserve: check looks for the key, but book is not given it"),
+                ):
+                    load(step, key, other=other)
+        load(key, key)
+        load('{ reference = "order.id", note = "key" }', key)  # under any name
+        load(key, order)
+        load(order, order)  # something else may be just as good, such as one parcel per order
+        load("", key, kind='command = ["./ship"]', other=f"server = {server}")  # we can't see what a command sends
 
     def test_mistakes_in_the_handlers_file(self):
         for old, new, says in (
