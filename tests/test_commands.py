@@ -256,6 +256,37 @@ class CommandLineTests(CommandsTestCase):
         self.assertEqual((result["achieved"], len(result["executed"])), (True, 6))
         self.assertEqual(result["failed"][0], {"action": "reserve(order=A-small, stock=north)", "error": "exit code 1"})
 
+    def test_warehouse_example(self):
+        example = ROOT / "examples" / "warehouse"
+        world_file = self.directory / "world.json"
+        with mock.patch.dict(os.environ, WAREHOUSE_WORLD=str(world_file)):
+            arguments = ("--seed", str(example / "seed.json"), "run", "fulfil_orders")
+            result = self.intent(*arguments, "--handlers", str(example / "handlers.toml"))
+        self.assertTrue(result["achieved"])
+        self.assertEqual(
+            [failure["action"] for failure in result["failed"]],
+            ["reserve(order=A-small, stock=north)", "reserve(order=B-large, stock=north)"],
+        )
+        attempts = self.intent("attempts")
+        shipped = [a for a in attempts if a["action"].startswith("ship")]
+        self.assertEqual([(a["outcome"], a["settled_by"]) for a in shipped], [("done", "check"), ("done", "handler")])
+        # The pretend world agrees with the journal: the same operations, each exactly once.
+        world = json.loads(world_file.read_text())
+        self.assertEqual(
+            list(world["reserved"]) + list(world["shipped"]),
+            [
+                a["key"]
+                for kind in ("reserve", "ship")
+                for a in attempts
+                if a["action"].startswith(kind) and a["outcome"] == "done"
+            ],
+        )
+        orders = self.intent("status")["state"]["Order"]
+        self.assertEqual(
+            {r["order"]: r["stock"] for r in world["reserved"].values()},
+            {name: order["stock"] for name, order in orders.items() if order["stock"]},
+        )
+
     def test_ctrl_c_stops_the_command_and_leaves_the_step_open(self):
         self.script("slow", "open('started', 'w').close(); time.sleep(60); record()")
         self.load('command = ["./slow"]')

@@ -93,3 +93,6 @@ jobs:
             | python -c 'import json,sys; r=json.load(sys.stdin); assert r["classification"] == "forced", r'
           intent --spec examples/rostering.intent --db "$RUNNER_TEMP/roster.db" run roster_filled \
             | python -c 'import json,sys; r=json.load(sys.stdin); assert r["achieved"] and r["evaluations"]["everyone_works"], r'
+          WAREHOUSE_WORLD="$RUNNER_TEMP/world.json" intent --seed examples/warehouse/seed.json \
+            --db "$RUNNER_TEMP/warehouse.db" run fulfil_orders --handlers examples/warehouse/handlers.toml \
+            | python -c 'import json,sys; r=json.load(sys.stdin); assert r["achieved"] and len(r["failed"]) == 2, r'

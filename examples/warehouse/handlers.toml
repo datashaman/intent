@@ -1,0 +1,13 @@
+# What to run for each capability in ../fulfilment.intent. Commands run in this directory.
+
+[reserve]
+command = ["python3", "warehouse.py", "reserve"]
+failure = "not-done"  # safe here: warehouse.py saves the reservation as the very last thing it does
+
+[pack]
+record_only = true  # nothing to run; only the new status is recorded
+
+[ship]
+command = ["python3", "warehouse.py", "ship"]
+check = ["python3", "warehouse.py", "was-shipped"]  # a failure may have come after the parcel was booked
+timeout = 10

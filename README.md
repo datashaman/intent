@@ -215,28 +215,42 @@ The planner is deterministic and minimises the **number of actions**, not financ
 
 ## Doing real work
 
-By default, committing an action only records it. To also run a command for each step, describe them in a handlers file:
+By default, committing an action only records it. A handlers file says what to run for each step. This one is [examples/warehouse/handlers.toml](examples/warehouse/handlers.toml), for the same unchanged `fulfilment.intent`:
 
 ```toml
-# fulfilment.handlers.toml
 [reserve]
-command = ["./handlers/reserve"]
-failure = "not-done"                 # a non-zero exit means it did not happen (default: "unknown")
-retries = 2
+command = ["python3", "warehouse.py", "reserve"]
+failure = "not-done"  # safe here: warehouse.py saves the reservation as the very last thing it does
 
 [pack]
-record_only = true                   # nothing to run
+record_only = true  # nothing to run; only the new status is recorded
 
 [ship]
-command = ["./handlers/ship"]
-check = ["./handlers/ship-status"]   # prints done or not-done
-timeout = 30
+command = ["python3", "warehouse.py", "ship"]
+check = ["python3", "warehouse.py", "was-shipped"]  # a failure may have come after the parcel was booked
+timeout = 10
 ```
 
+`warehouse.py` is a pretend warehouse that goes wrong in two ways on purpose: north is closed although Intent's records say it has stock, and the connection drops just after the first parcel is booked.
+
 ```bash
-python -m intent_runtime --db real.db run fulfil_orders --handlers fulfilment.handlers.toml
-python -m intent_runtime --db real.db attempts
+python -m intent_runtime --seed examples/warehouse/seed.json --db warehouse.db \
+  run fulfil_orders --handlers examples/warehouse/handlers.toml
+python -m intent_runtime --db warehouse.db attempts
 ```
+
+Both orders are still shipped. The attempts, in short:
+
+| Attempt | Outcome | |
+|---|---|---|
+| `reserve(order=A-small, stock=north)` | not done | the north warehouse is closed for stocktaking |
+| `reserve(order=A-small, stock=south)` | done | planned again, without the step that failed |
+| `ship(order=A-small)` | done | lost the connection; `check` found that it was booked, so it was not booked twice |
+| `reserve(order=B-large, stock=north)` | not done | each failure rules out one exact step, so north is asked again |
+| `reserve(order=B-large, stock=south)` | done | |
+| `ship(order=B-large)` | done | |
+
+What "really" happened is in `examples/warehouse/world.json`. To start over, delete that file and `warehouse.db`.
 
 Each command gets the step as JSON on standard input. Exit code 0 means done, and only then is the new state recorded. Every step is written down before it starts, so a crash cannot lose track of it.
 
@@ -264,4 +278,4 @@ This is a small-state research prototype, not a production workflow engine.
 - No LLM integration; the eventual role of an LLM would be proposing objectives/plans or translating user intent, not executing unchecked transitions.
 - No general simulation of concurrent, irreversible or nondeterministic effects. Effects are predictions; values observed from a real step cannot be recorded yet.
 
-Next: a complete example with real commands (stage 4 in [DESIGN-v0.3.md](DESIGN-v0.3.md)).
+[DESIGN-v0.3.md](DESIGN-v0.3.md) explains how real steps were designed, and what they leave out.
