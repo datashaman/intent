@@ -211,6 +211,14 @@ def parse_field(raw: str) -> Field:
 
 
 Row = tuple[int, str, int]  # indentation, stripped text, line number
+# Everything before a comment: a # inside a string does not start one. Strings end where Python says they do.
+CODE = re.compile(
+    r"""(?: [^"'#]
+        | \"{3} (?: \\. | (?!\"{3}) [^\\] )* \"{3} | '{3} (?: \\. | (?!'{3}) [^\\] )* '{3}
+        | "  (?: \\. | [^"\\] )* "  | '  (?: \\. | [^'\\] )* '
+    )*""",
+    re.VERBOSE,
+)
 QUANTIFIER = rf"(forall|exists)\s+({NAME})\s+in\s+({NAME})\s*:"
 
 
@@ -240,10 +248,16 @@ def parse_predicate(lines: list[Row], objective: bool = False) -> ast.expr:
     return tag(ast.Call(func=ast.Name(id=kind, ctx=ast.Load()), args=[bound, inner], keywords=[]), number)
 
 
+def without_comment(line: str) -> str:
+    end = CODE.match(line).end()
+    return line[:end] if line[end:].startswith("#") else line  # or a string that never ends, reported later
+
+
 def parse(source: str) -> Domain:
     rows: list[Row] = []
-    for number, raw in enumerate(source.splitlines(), 1):
-        if not raw.strip() or raw.lstrip().startswith("#"):
+    for number, line in enumerate(source.splitlines(), 1):
+        raw = without_comment(line)
+        if not raw.strip():
             continue
         with at_line(number):
             require("\t" not in raw, "use spaces, not tabs")

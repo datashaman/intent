@@ -37,8 +37,9 @@ A specification is paired with a **seed** (a JSON state, [§6](#6-state-model)).
 ### 2.1 Lines and indentation
 
 - A specification is processed line by line.
-- Lines that are empty, contain only whitespace, or whose first non-whitespace character is `#` are **ignored**. There are no trailing comments: `#` after other content on a line is not a comment.
-- Indentation MUST use spaces. A tab anywhere on a significant line is an error.
+- `#` starts a **comment**, which runs to the end of the line, unless it is inside a string literal ([§4.1](#41-syntax)). Comments are removed first and may contain anything. *New in v0.5:* before, a comment could only follow an expression or have a line to itself.
+- Lines that are then empty or contain only whitespace are **ignored**.
+- Indentation MUST use spaces. A tab anywhere on a significant line, except in a comment, is an error.
 - Leading and trailing whitespace is stripped from each significant line after its indentation (the count of leading spaces) is recorded.
 - A line with indentation `0` starts a **declaration**. All following lines with indentation `> 0` form its **body**, up to the next line with indentation `0`.
 - Indentation width is not fixed; only relative depth matters ([§3.6](#36-predicate-blocks)).
@@ -616,8 +617,7 @@ Deliberate limitations of v0.4:
 1. **Null guards are syntactic.** Only direct `alias.field == null` / `!= null` comparisons count as guards ([§5.4](#54-null-guards)). A guard expressed any other way, such as `t.priority >= 0` or an `exists(…)`, does not make a field non-null, and guard knowledge does not flow out of a quantifier into the expression around it.
 2. **Enum constants share one namespace for lookup.** A bare name resolves to a constant if *any* enum declares it; static typing then checks it against the field it is compared with or assigned to.
 3. **`str` to `ref` is checked at runtime.** Assigning or comparing a `str` with a `ref(E)` is allowed statically; a dangling reference is rejected when the transition runs.
-4. **No trailing comments.** `#` starts a comment only at the beginning of a line.
-5. **Expressions fit on one line.** Only block quantifiers ([§3.6](#36-predicate-blocks)) span lines.
+4. **Expressions fit on one line.** Only block quantifiers ([§3.6](#36-predicate-blocks)) span lines.
 
 Out of scope for v0.4 (see also the [README](README.md#limits)): entity creation and deletion, authorization, timers, human tasks, and action costs or priorities.
 
@@ -627,6 +627,7 @@ Out of scope for v0.4 (see also the [README](README.md#limits)): entity creation
 
 | Section | Test |
 |---|---|
+| §2.1 | `test_any_line_can_end_with_a_comment`, `test_a_hash_in_a_string_is_not_a_comment`, `test_mistakes_next_to_comments_are_reported` |
 | §2.3, §3.3, §3.4 | `test_unreferenceable_names_are_rejected` |
 | §3.1 | `test_whitespace_in_headers_is_flexible` |
 | §3.7 | `ReturnedValueTests` in `tests/test_runtime.py` and `tests/test_effects.py`, `ReturnedValueCrashTests` |

@@ -3,15 +3,12 @@ domain release
 
 # A release is named by its tag, such as v0.5.0.
 entity Release:
-    # The commit it was prepared from, and the one that gets the tag.
-    base: str?
-    commit: str?
+    base: str?      # the commit it was prepared from
+    commit: str?    # the commit that gets the tag
     pushed: bool
-    # The CI run that passed.
-    ci: str?
+    ci: str?        # the CI run that passed
     tagged: bool
-    # The release page.
-    url: str?
+    url: str?       # the release page
 
 # Something that must be in order before the release is committed.
 entity Check:

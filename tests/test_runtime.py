@@ -1,5 +1,7 @@
+import ast
 import copy
 import importlib.util
+import io
 import itertools
 import json
 import random
@@ -7,12 +9,13 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import tokenize
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from intent_runtime.effects import RECORD_ONLY, run_with_handlers
-from intent_runtime.language import DomainError, Rejected, evaluate, expression, parse
+from intent_runtime.language import DomainError, Rejected, evaluate, expression, parse, without_comment
 from intent_runtime.runtime import (
     SOLVERS,
     Action,
@@ -334,6 +337,58 @@ class RuntimeTests(unittest.TestCase):
             self.assertNotEqual(source, self.source)
             line = source.splitlines().index(new) + 1
             with self.subTest(new=new), self.assertRaisesRegex(DomainError, f"^Line {line}: "):
+                parse(source)
+
+    def test_any_line_can_end_with_a_comment(self):
+        def contents(source):
+            return json.dumps(vars(parse(source)), default=lambda x: ast.dump(x) if isinstance(x, ast.AST) else vars(x))
+
+        for path in [*ROOT.glob("examples/**/*.intent"), *ROOT.glob("release/*.intent")]:
+            lines = path.read_text().splitlines()
+            for comment in ('  # isn\'t "this" ( implies nice?:', "#", " #\ttab"):
+                with self.subTest(path=path.name, comment=comment):
+                    # Lines that are blank or only a comment stay as they are.
+                    noted = [f"{line}{comment}" if line.split("#")[0].strip() else line for line in lines]
+                    self.assertEqual(contents("\n".join(noted)), contents("\n".join(lines)))
+
+    def test_a_hash_in_a_string_is_not_a_comment(self):
+        for literal, value in [("'#1'", "#1"), ('"it\'s #1"', "it's #1"), (r"'\'#1'", "'#1"), ('"""a"#1"""', 'a"#1')]:
+            source = (
+                self.source + f"\nevaluation hash:\n    exists order in Order:\n        order.sku == {literal} # '\n"
+            )
+            with self.subTest(literal=literal):
+                domain, state = parse(source), copy.deepcopy(self.seed)
+                self.assertFalse(evaluate(domain.evaluations["hash"], domain, state))
+                next(iter(state["Order"].values()))["sku"] = value
+                self.assertTrue(evaluate(domain.evaluations["hash"], domain, state))
+
+        # Strings have to end where Python says they do, since expressions are read by Python's own parser.
+        rng, compared = random.Random(0), 0
+        for _ in range(5000):
+            line = "x" + "".join(rng.choices(["'", '"', "#", "\\", " ", "y", "'''", '"""'], k=rng.randrange(12)))
+            try:
+                tokens = list(tokenize.generate_tokens(io.StringIO(line).readline))
+            except (tokenize.TokenError, SyntaxError):
+                continue
+            if any(token.type == tokenize.ERRORTOKEN and token.string in "'\"" for token in tokens):
+                continue  # before Python 3.12, a string that never ends is not an exception
+            start = next((token.start[1] for token in tokens if token.type == tokenize.COMMENT), None)
+            self.assertEqual(without_comment(line), line[:start])
+            compared += 1
+        self.assertGreater(compared, 1000)
+
+    def test_mistakes_next_to_comments_are_reported(self):
+        for old, new, message in [
+            ("    paid: bool", "    paid: # bool", "Unknown field type"),
+            ("    paid: bool", "    paid: bool 'x # y", "Unknown field type"),
+            ("    paid: bool", "    paid: bool\t# tab", "use spaces, not tabs"),
+            ("    requires order.paid", "    requires # order.paid", "Invalid capability clause: requires$"),
+            ("    requires order.paid", "    requires order.sku == 'x # y", "Invalid expression"),
+        ]:
+            source = self.source.replace(old, new, 1)
+            self.assertNotEqual(source, self.source)
+            line = source.splitlines().index(new) + 1
+            with self.subTest(new=new), self.assertRaisesRegex(DomainError, f"^Line {line}: .*{message}"):
                 parse(source)
 
     def test_whitespace_in_headers_is_flexible(self):
