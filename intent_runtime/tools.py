@@ -178,7 +178,7 @@ class CallTool:
         with tempfile.TemporaryFile() as output:
             called_at = 0
             try:
-                with self.tool.server.open(self.timeout, step.lock_fd, output) as server:
+                with self.tool.server.open(self.timeout, [step.lock_fd], output) as server:
                     tools = server.tools()
                     for tool in (self.tool, self.check):
                         if tool and (problem := tool.problem(tools)):

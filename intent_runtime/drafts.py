@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from itertools import islice
 from typing import Any
 
+from .servers import Address, Program
 from .tools import as_dict
 
 TEXT_LIMIT = 200  # characters of a description, or of anything else the server says
@@ -25,22 +26,33 @@ INTRODUCTION = """\
 # - Arguments with a fixed value go in constants instead, such as constants = { service = "express" }.
 # - If the capability returns values, say where they are: returns = { "order.tracking" = "number" }.
 # - A tool that changes nothing can be the check of another step. Then found is the list of what it finds. If
-#   that can have other things in it, such as similar ones, add contains_key = true. If the tool always finds
-#   new things at once, add empty = "not-done", so that an empty list means that the step was not done. If it
-#   takes a while to find them, add keep_looking = 30, which is in seconds.
+#   that can have other things in it, such as similar ones, add contains_key = true.
 # - Or it can be a step of its own, with read_only = true and no found.
+"""
+STARTED = """\
+# - If such a tool always finds new things at once, add empty = "not-done", so that an empty list means that the
+#   step was not done. If it takes a while to find them, add keep_looking = 30, which is in seconds.
 #
 # The server runs in the directory of the handlers file. The descriptions come from the server, and Intent
 # does not know whether they are true.
 """
+ON_THE_WEB = """\
+# - If such a tool takes a while to find new things, add keep_looking = 30, which is in seconds. Intent can't stop
+#   this server, which may still do a step after Intent gave up on it. Only if it is always done and found within
+#   that time, add empty = "not-done", so that an empty list means that the step was not done.
+#
+# A token command runs in the directory of the handlers file. The descriptions come from the server, and Intent
+# does not know whether they are true.
+"""
 
 
-def draft(server: Sequence[str], tools: Sequence[dict[str, Any]]) -> str:
+def draft(server: Program | Address, tools: Sequence[dict[str, Any]]) -> str:
     """A handlers file with every tool in it. All of it is commented out, whatever the server says."""
-    return "\n".join([INTRODUCTION, *("\n".join(table(server, tool)) + "\n" for tool in tools)])
+    introduction = INTRODUCTION + (ON_THE_WEB if isinstance(server, Address) else STARTED)
+    return "\n".join([introduction, *("\n".join(table(server.settings, tool)) + "\n" for tool in tools)])
 
 
-def table(server: Sequence[str], tool: dict[str, Any]) -> Iterator[str]:
+def table(server: Mapping[str, str | Sequence[str]], tool: dict[str, Any]) -> Iterator[str]:
     """The lines for one tool. Settings start with "#", and everything else with "# "."""
     hints, takes = as_dict(tool.get("annotations")), as_dict(tool.get("inputSchema"))
     arguments = {name: simple(about, takes) for name, about in as_dict(takes.get("properties")).items()}
@@ -68,7 +80,8 @@ def table(server: Sequence[str], tool: dict[str, Any]) -> Iterator[str]:
         yield "# It does not describe its answer. If that is only text, replace found with contains_key = true, and do"
         yield "# not give the tool the key."
     yield "#[CAPABILITY.check]" if check else "#[CAPABILITY]"
-    yield f"#server = [{', '.join(map(quoted, server))}]"
+    for name, value in server.items():
+        yield f"#{name} = " + (quoted(value) if type(value) is str else f"[{', '.join(map(quoted, value))}]")
     yield f"#tool = {quoted(tool['name'])}"
     if arguments:  # if none is needed, which ones to give is a choice, so show them all
         empty = {name: '[""]' if arguments[name].get("type") == "array" else '""' for name in needed or arguments}

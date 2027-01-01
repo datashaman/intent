@@ -1,6 +1,6 @@
 # Design: MCP servers over the web
 
-**Status:** accepted, with all recommendations in [§8](#8-decisions). The first two stages in [§9](#9-building-and-testing-it) are built. `intent mcp-tools` can't use an address yet.
+**Status:** accepted, with all recommendations in [§8](#8-decisions). Everything in [§9](#9-building-and-testing-it) is built, except for the trial with a token on a hosted server.
 
 This builds on [MCP tools as handlers](design-mcp-tools.md) and [combining values in MCP arguments](design-combined-arguments.md).
 
@@ -123,7 +123,7 @@ intent mcp-tools https://api.githubcopilot.com/mcp/ gh auth token
 
 1. **The client** (built), tested against a misbehaving pretend server that hangs up, answers halfway, redirects, and sends streams in pieces.
 2. **Handlers** (built): `url`, `token`, and the rule in §5. The test from §1 is now permanent, and shows that one order gets two parcels without the rule.
-3. **Help and a trial:** `intent mcp-tools` with an address, the documentation, and the lost-answer cases on a real hosted server.
+3. **Help** (built) **and a trial:** `intent mcp-tools` with an address, the documentation, and the lost-answer cases on a real hosted server.
 
 For that trial I'd use GitHub's hosted server and the test repository. It means sending an access token to `api.githubcopilot.com`, so I'll ask first. So far I have only asked that server what it needs, without logging in.
 

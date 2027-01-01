@@ -13,7 +13,7 @@ from .commands import DEFAULT_TIMEOUT, load_handlers
 from .drafts import draft
 from .effects import Unsettled, resolve, run_with_handlers
 from .language import DomainError, describe, parse, require
-from .mcp import NotCalled, Server
+from .mcp import NotCalled
 from .runtime import (
     SOLVERS,
     Journal,
@@ -26,6 +26,7 @@ from .runtime import (
     run,
     validate_state,
 )
+from .servers import Address, Program
 
 NEEDS_A_PERSON = 3  # exit code when a real step may or may not have happened (1: any other error, 2: usage)
 
@@ -85,10 +86,16 @@ def check(specs: list[Path], seed: Path | None) -> int:
     return 1 if failed else 0
 
 
-def mcp_tools(server: list[str]) -> int:
-    """Print the tools of an MCP server as a handlers file to finish. Calls none of them."""
+def mcp_tools(first: str, *rest: str) -> int:
+    """Print the tools of an MCP server as a handlers file to finish. Calls none of them. What follows an address
+    is the command that prints the token."""
     try:
-        with Server(server, timeout=DEFAULT_TIMEOUT) as running:
+        server = Address(first, rest or None, Path()) if "://" in first else Program((first, *rest), Path())
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    try:
+        with server.open(DEFAULT_TIMEOUT) as running:
             print(draft(server, running.tools()), end="")
     except NotCalled as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -145,7 +152,8 @@ def main() -> int:
     tools_cmd = sub.add_parser(
         "mcp-tools", help="print the tools of an MCP server as a handlers file to finish, without calling any"
     )
-    tools_cmd.add_argument("server", nargs=argparse.REMAINDER, metavar="SERVER ...", help="how to start the server")
+    about_server = "how to start the server, or its address, followed by a command that prints an access token"
+    tools_cmd.add_argument("server", nargs=argparse.REMAINDER, metavar="SERVER ...", help=about_server)
     args = parser.parse_args()
     if args.command == "analyze":
         args.command = "analyse"
@@ -153,8 +161,8 @@ def main() -> int:
         return check(args.specs or [args.spec], args.seed)
     if args.command == "mcp-tools":
         if not args.server:
-            tools_cmd.error("say how to start the server, such as: intent mcp-tools npx -y courier-mcp@1.4.0")
-        return mcp_tools(args.server)
+            tools_cmd.error("say how to start the server, such as: npx -y courier-mcp@1.4.0, or give its address")
+        return mcp_tools(*args.server)
     try:
         source = args.spec.read_text()
         domain = parse(source)

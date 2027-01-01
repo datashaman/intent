@@ -17,7 +17,6 @@ from .processes import stop, with_output
 from .runtime import Outcome, Values
 from .servers import Address, Program
 from .tools import CallTool, LookUp, check_names, tool_from
-from .web import address
 
 DEFAULT_TIMEOUT = 60.0  # seconds
 OUTPUT_LIMIT = 1_000_000  # bytes read of what a command prints as an answer
@@ -239,12 +238,11 @@ def server_from(settings: dict[str, Any], directory: Path) -> Program | Address:
         return Program(arguments_from(settings, "server"), directory)
     url = settings["url"]
     require(type(url) is str, 'url must be an address, such as "https://example.com/mcp"')
+    token = arguments_from(settings, "token", '["gh", "auth", "token"]') if "token" in settings else None
     try:
-        address(url)
+        return Address(url, token, directory)
     except ValueError as exc:
         raise DomainError(f"url: {exc}") from None
-    example = '["gh", "auth", "token"]'
-    return Address(url, arguments_from(settings, "token", example) if "token" in settings else None, directory)
 
 
 def only_known(settings: dict[str, Any], known: set[str]) -> None:

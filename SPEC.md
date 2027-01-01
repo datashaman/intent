@@ -674,7 +674,7 @@ With `keep_looking`, a `check` with a `url` also looks again if its server can't
 
 ##### Drafts
 
-`intent mcp-tools SERVER...` starts a server in the current directory and prints a draft of a handlers file with all its tools. It calls none of them and opens no database. The draft is entirely commented out, whatever the server says. Arguments in it have an empty source, which is not valid until it is filled in.
+`intent mcp-tools SERVER...` starts a server in the current directory and prints a draft of a handlers file with all its tools. `intent mcp-tools ADDRESS [TOKEN-COMMAND...]` does the same for a server on the web (*new since v0.8*): anything with `://` in it is an address, and what follows it is the command that prints the token, which the draft has as `token`. It calls none of them and opens no database. The draft is entirely commented out, whatever the server says. Arguments in it have an empty source, which is not valid until it is filled in.
 
 #### 9.4.3 After a run
 
@@ -759,5 +759,5 @@ Out of scope for v0.8 (see also the [README](README.md#limits)): entity creation
 | §9.3 | `test_journal_restart_resumes_and_idempotent_objective` |
 | §9.4 | `tests/test_effects.py`; `CrashTests` kills the process before every database statement and around every real step |
 | §9.4.1 | `tests/test_commands.py` |
-| §9.4.2 | `tests/test_tools.py` and `tests/test_servers.py`, `tests/test_mcp.py` and `tests/test_web.py` for the protocol, and `tests/test_drafts.py` for `intent mcp-tools` |
+| §9.4.2 | `tests/test_tools.py` and `tests/test_servers.py`, `tests/test_mcp.py` and `tests/test_web.py` for the protocol, and `tests/test_drafts.py` and `tests/test_servers.py` for `intent mcp-tools` |
 | §9.5 | `AnalysisTests` (one test per classification, plus `test_every_reported_dead_end_is_real`) |

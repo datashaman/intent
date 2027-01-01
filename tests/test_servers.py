@@ -1,4 +1,4 @@
-"""Handlers that call a tool at an address on the web: what is different from a server that we start ourselves."""
+"""MCP servers at an address on the web, in handlers and in drafts: what is different from a server that we start."""
 
 import json
 import os
@@ -7,16 +7,19 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import unittest
 from dataclasses import replace
 from unittest import mock
 
 from intent_runtime import tools
+from intent_runtime.commands import load_handlers
 from intent_runtime.effects import Unsettled, run_with_handlers
 from intent_runtime.language import DomainError
 from intent_runtime.runtime import Blocked, Outcome, achieved
 
 from . import test_tools
+from .test_drafts import CommandCase, finished
 from .test_tools import AT_ONCE, SERVER, ToolsTestCase
 from .test_web import TOKEN, WebServers
 
@@ -269,6 +272,45 @@ class StillWorkingTests(OnTheWeb):
 
 class ServerCrashTests(OnTheWeb, test_tools.ToolCrashTests):
     """The same crashes as for a server that we start."""
+
+
+class DraftTests(WebServers, CommandCase):
+    def test_a_draft_from_an_address(self):
+        for quirks in (("real", "login"), ("real", "login", "old")):
+            with self.subTest(quirks), self.running(*quirks) as url:
+                text = self.draft(url, "echo", TOKEN)
+                methods = self.methods()
+                self.assertIn("tools/list", methods)
+                self.assertNotIn("tools/call", methods)
+                self.assertEqual(tomllib.loads(text), {})
+                self.assertIn("Intent can't stop\n#   this server", text)
+                self.assertNotIn("always finds new things at once", text)
+                text = finished(text, "ship", "ship")
+                about = {"url": url, "token": ["echo", TOKEN]}
+                drafted = tomllib.loads(text)["ship"]
+                self.assertEqual(drafted, drafted | about | {"tool": "book"})
+                self.assertEqual(drafted["check"], drafted["check"] | about | {"tool": "search"})
+                file = self.directory / "handlers.toml"
+                file.write_text(text.replace('= ""', '= "key"').replace('found = "key"', 'found = "parcels"'))
+                self.assertEqual(list(load_handlers(file)), ["ship"])
+
+    def test_without_a_token(self):
+        with self.running("real") as url:
+            self.assertEqual(finished(self.draft(url)).count(f'url = "{url}"\ntool = '), 2)
+        self.assertIn(f'#server = ["{sys.executable}"', self.draft(sys.executable, SERVER))
+
+    def test_errors(self):
+        with self.running("login") as url:
+            self.assertIn("Error: 127.0.0.1: the server wants a token", self.draft(url, code=1))
+            self.assertIn("the server did not accept the token", self.draft(url, "echo", "wrong", code=1))
+            self.received()
+            says = self.draft(url, "sh", "-c", "echo log in first >&2; exit 1", code=1)
+            self.assertEqual(says, "Error: the token command failed with exit code 1: log in first\n")
+            self.assertEqual(self.received(), [])
+        says = self.draft("http://example.com/s3cret", "touch", "ran", code=1)
+        self.assertEqual(says, "Error: the address must start with https://, unless it is on this computer\n")
+        self.assertFalse((self.directory / "ran").exists())
+        self.assertIn("must start with https://", self.draft("ftp://example.com", code=1))
 
 
 if __name__ == "__main__":

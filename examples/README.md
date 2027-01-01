@@ -239,7 +239,7 @@ It asks again after 1 second, then 2, then 4, and so on, because some services o
 
 - The tool finds new things at once, or always within the time of `keep_looking`.
 - It searches inside texts, or `check` gives it exactly the same text as the step.
-- Stopping the server also stops the work. Many servers only pass a request on to a website, which may still carry it out.
+- Stopping the server also stops the work, or the work is always over within the time of `keep_looking`. Many servers only pass a request on to a website, which may still carry it out.
 
 If a tool takes neither a reference nor a text, there is no safe way to look, and a person has to settle a lost answer.
 
@@ -251,6 +251,40 @@ intent --spec examples/warehouse/warehouse.intent --db warehouse-mcp.db \
 ```
 
 The steps are the same as above. In the handlers file you can mix commands and tools; `reserve` is still a command here. [SPEC §9.4.2](../SPEC.md#942-mcp-tools) has every setting.
+
+### Using an MCP server on the web
+
+Many services offer an MCP server at a web address. Use `url` instead of `server`. If you have to log in, `token` is a command that prints an access token:
+
+```toml
+[ship]
+url = "https://courier.example.com/mcp"
+token = ["printenv", "COURIER_TOKEN"]
+tool = "create_shipment"
+arguments = { reference = "key", sku = "order.sku" }
+```
+
+The command can also ask a password manager, or a program that is already logged in, such as `["gh", "auth", "token"]`. Don't put the token itself in the file. Services where you can only log in with a browser don't work yet.
+
+`intent mcp-tools` takes an address too. What follows it is the token command:
+
+```sh
+intent mcp-tools https://courier.example.com/mcp printenv COURIER_TOKEN
+```
+
+**Intent can't stop a server on the web.** When it takes too long, Intent can only hang up, and the server may still finish the step. So give `check` time to see that happen:
+
+```toml
+[ship.check]
+tool = "find_shipments"
+arguments = { reference = "key" }
+found = "shipments"
+keep_looking = 60  # longer than the server could still be working on it
+```
+
+If nothing turns up in that time, Intent stops for a person. With `empty = "not-done"`, it does the step again instead. Intent refuses that without `keep_looking`. Even with it, a server that is slower than you thought could do the step twice.
+
+A token can often do more than your steps need. If the service has tokens with fewer rights, use one of those. Check also what you send: the service sees the values in `arguments`, and the key.
 
 ### Writing your own handlers
 

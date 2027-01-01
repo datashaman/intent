@@ -51,6 +51,9 @@ class WebServers(unittest.TestCase):
         path.unlink(missing_ok=True)
         return [json.loads(line) for line in lines]
 
+    def methods(self):
+        return [request["method"] for request in self.received()]
+
 
 class WebCase(WebServers):
     def setUp(self):
@@ -62,9 +65,6 @@ class WebCase(WebServers):
     def hurry(self, server):
         """Let the time limit of a server come soon, now that we are connected."""
         server.deadline = time.monotonic() + 0.5
-
-    def methods(self):
-        return [request["method"] for request in self.received()]
 
 
 class WebTests(WebCase):

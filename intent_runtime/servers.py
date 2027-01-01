@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import tempfile
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,19 +30,28 @@ class Program:
         """What to record about it."""
         return self.argv
 
-    def open(self, timeout: float, lock_fd: int, stderr: Any) -> Client:
+    @property
+    def settings(self) -> dict[str, str | tuple[str, ...]]:
+        """How a handlers file says it."""
+        return {"server": self.argv}
+
+    def open(self, timeout: float, pass_fds: Sequence[int] = (), stderr: Any = None) -> Client:
         """The server, to use in a ``with`` statement. Raises NotCalled, also when it is used."""
-        return Server(self.argv, self.directory, timeout=timeout, pass_fds=[lock_fd], stderr=stderr)
+        return Server(self.argv, self.directory, timeout=timeout, pass_fds=pass_fds, stderr=stderr)
 
 
 @dataclass(frozen=True)
 class Address:
-    """A server that somebody else runs. ``token`` is a command, which runs in ``directory`` each time."""
+    """A server that somebody else runs. ``token`` is a command, which runs in ``directory`` each time.
+    Raises ValueError if the address can't be used."""
 
     url: str
     token: tuple[str, ...] | None
     directory: Path
     passes = True
+
+    def __post_init__(self):
+        address(self.url)
 
     @property
     def label(self) -> tuple[str, ...]:
@@ -49,7 +59,11 @@ class Address:
         parts = address(self.url)
         return (f"{parts.scheme}://{parts.netloc}",)
 
-    def open(self, timeout: float, lock_fd: int, stderr: Any) -> Client:
+    @property
+    def settings(self) -> dict[str, str | tuple[str, ...]]:
+        return {"url": self.url} | ({} if self.token is None else {"token": self.token})
+
+    def open(self, timeout: float, pass_fds: Sequence[int] = (), stderr: Any = None) -> Client:
         started = time.monotonic()
         token = None if self.token is None else printed_token(self.token, self.directory, timeout)
         try:

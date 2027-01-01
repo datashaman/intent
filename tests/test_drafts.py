@@ -9,11 +9,13 @@ from pathlib import Path
 from intent_runtime.commands import load_handlers
 from intent_runtime.drafts import PLACE_LIMIT, draft
 from intent_runtime.language import DomainError, parse
+from intent_runtime.servers import Program
 
 from .test_mcp import SERVER
 from .test_runtime import ROOT
 
 WAREHOUSE = ROOT / "examples" / "warehouse"
+SERVE = Program(("serve",), Path())
 
 
 def finished(text, *names):
@@ -31,7 +33,7 @@ def schema(**properties):
 class DraftTests(unittest.TestCase):
     def one(self, **tool):
         """The draft of a single tool: its text without the introduction, and its settings."""
-        text = draft(["serve"], [{"name": "t", **tool}])
+        text = draft(SERVE, [{"name": "t", **tool}])
         self.assertEqual(tomllib.loads(text), {})
         return text.split("\n\n", 1)[1], tomllib.loads(finished(text))["CAPABILITY"]
 
@@ -140,7 +142,7 @@ class DraftTests(unittest.TestCase):
         }
         for hints in ({}, {"readOnlyHint": True}, {"idempotentHint": True}):
             with self.subTest(hints):
-                text = draft([evil, "-y"], [tool | {"annotations": hints}])
+                text = draft(Program((evil, "-y"), Path()), [tool | {"annotations": hints}])
                 self.assertEqual(tomllib.loads(text), {})
                 self.assertTrue(all(c == "\n" or c.isprintable() for c in text))
                 self.assertLess(max(map(len, text.splitlines())), 1000)
@@ -162,7 +164,7 @@ class DraftTests(unittest.TestCase):
             {"name": "book", "inputSchema": schema(reference={})},
             {"name": "find", "annotations": {"readOnlyHint": True}},
         ]
-        text = finished(draft(["serve"], tools), "ship", "ship")
+        text = finished(draft(SERVE, tools), "ship", "ship")
         with tempfile.TemporaryDirectory() as directory:
             file = Path(directory) / "handlers.toml"
             for old, new, says in (
@@ -183,8 +185,9 @@ class DraftTests(unittest.TestCase):
             self.assertEqual(list(load_handlers(file, domain)), ["ship"])
 
 
-class CommandTests(unittest.TestCase):
+class CommandCase(unittest.TestCase):
     def setUp(self):
+        super().setUp()
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
@@ -197,6 +200,8 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(done.returncode, code, done.stderr)
         return done.stdout if code == 0 else done.stderr
 
+
+class CommandTests(CommandCase):
     def test_the_warehouse_example_is_a_finished_draft(self):
         text = finished(self.draft("python3", "courier.py", cwd=WAREHOUSE), "ship", "ship", "cancel")
         drafted = tomllib.loads(text)

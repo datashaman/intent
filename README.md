@@ -60,7 +60,7 @@ Without installing anything, `python3 -m intent_runtime` does the same as `inten
 | `intent attempts` | List real steps and what became of them |
 | `intent resolve ID done` | Say what happened to a real step when Intent can't tell (or `not-done`) |
 | `intent check SPEC...` | Check specs and their seeds without a database, for an editor or CI |
-| `intent mcp-tools SERVER...` | Print the tools of an MCP server as a handlers file to finish ([example](examples/README.md#using-an-mcp-server)) |
+| `intent mcp-tools SERVER...` | Print the tools of an MCP server as a handlers file to finish ([example](examples/README.md#using-an-mcp-server)). Give a command that starts it, or [its address](examples/README.md#using-an-mcp-server-on-the-web) |
 
 These options go before the command:
 
@@ -80,7 +80,7 @@ These options go before the command:
 | [docs/design-returned-values.md](docs/design-returned-values.md) | Why rules can't read the values that real steps return |
 | [docs/design-mcp-tools.md](docs/design-mcp-tools.md) | Why steps that call MCP tools work the way they do |
 | [docs/design-combined-arguments.md](docs/design-combined-arguments.md) | Why MCP tools without a reference number can still be checked |
-| [docs/design-mcp-web.md](docs/design-mcp-web.md) | How MCP servers over the web could be used (not built yet) |
+| [docs/design-mcp-web.md](docs/design-mcp-web.md) | Why MCP servers on the web need more care than ones on your computer |
 
 ## Limits
 
