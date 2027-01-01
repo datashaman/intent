@@ -15,3 +15,10 @@ intent = "intent_runtime.__main__:main"
 
 [tool.setuptools]
 packages = ["intent_runtime"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]

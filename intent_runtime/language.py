@@ -2,6 +2,7 @@
 
 No source expression is evaluated as Python code.
 """
+
 from __future__ import annotations
 
 import ast
@@ -50,6 +51,7 @@ def at_line(number: int) -> Iterator[None]:
 @dataclass(frozen=True)
 class Field:
     """A field type; also used for expression types ("null" and "const" kinds)."""
+
     kind: str
     nullable: bool = False
     values: tuple[str, ...] = ()
@@ -86,17 +88,38 @@ class Domain:
 
     @property
     def constants(self) -> set[str]:
-        return {v for fields in self.entities.values() for f in fields.values()
-                if f.kind == "enum" for v in f.values}
+        return {v for fields in self.entities.values() for f in fields.values() if f.kind == "enum" for v in f.values}
 
 
 # ---------------------------------------------------------------- expressions
 
 # Only these syntax nodes are accepted; the checker and evaluator handle each.
-ALLOWED = (ast.Expression, ast.Constant, ast.Name, ast.Attribute, ast.Load,
-           ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not, ast.USub,
-           ast.BinOp, ast.Add, ast.Sub, ast.Mult, ast.Compare, ast.Eq,
-           ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.Call)
+ALLOWED = (
+    ast.Expression,
+    ast.Constant,
+    ast.Name,
+    ast.Attribute,
+    ast.Load,
+    ast.BoolOp,
+    ast.And,
+    ast.Or,
+    ast.UnaryOp,
+    ast.Not,
+    ast.USub,
+    ast.BinOp,
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.Compare,
+    ast.Eq,
+    ast.NotEq,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
+    ast.In,
+    ast.Call,
+)
 
 
 def expression(source: str, line: int | None = None) -> ast.expr:
@@ -109,13 +132,11 @@ def expression(source: str, line: int | None = None) -> ast.expr:
                 depth += 1
             elif token.string in (")", "]", "}"):
                 depth -= 1
-            elif (depth == 0 and seen_operand and token.type == tokenize.NAME
-                  and token.string == "implies"):
+            elif depth == 0 and seen_operand and token.type == tokenize.NAME and token.string == "implies":
                 # Infix form only; a leading ``implies(a, b)`` is the call form.
-                left = expression(source[:token.start[1]].strip(), line)
-                right = expression(source[token.end[1]:].strip(), line)
-                return tag(ast.Call(func=ast.Name(id="implies", ctx=ast.Load()),
-                                    args=[left, right], keywords=[]), line)
+                left = expression(source[: token.start[1]].strip(), line)
+                right = expression(source[token.end[1] :].strip(), line)
+                return tag(ast.Call(func=ast.Name(id="implies", ctx=ast.Load()), args=[left, right], keywords=[]), line)
             seen_operand = True
         node = ast.parse(source, mode="eval")
     except (SyntaxError, tokenize.TokenError) as exc:
@@ -123,11 +144,14 @@ def expression(source: str, line: int | None = None) -> ast.expr:
     for item in ast.walk(node):
         require(isinstance(item, ALLOWED), f"Unsupported expression: {type(item).__name__}")
         if isinstance(item, ast.Call):
-            require(isinstance(item.func, ast.Name) and not item.keywords and item.func.id in FUNCTIONS,
-                    "Only DSL functions may be called")
+            require(
+                isinstance(item.func, ast.Name) and not item.keywords and item.func.id in FUNCTIONS,
+                "Only DSL functions may be called",
+            )
         if isinstance(item, ast.Attribute):
-            require(isinstance(item.value, ast.Name) and not item.attr.startswith("_"),
-                    "Only entity fields may be accessed")
+            require(
+                isinstance(item.value, ast.Name) and not item.attr.startswith("_"), "Only entity fields may be accessed"
+            )
         if isinstance(item, ast.Constant):
             require(type(item.value) in (int, str, bool, type(None)), "Unsupported literal")
     return tag(node.body, line)
@@ -140,13 +164,19 @@ def tag(node: ast.expr, line: int | None) -> ast.expr:
 
 
 def binder(node: ast.expr) -> tuple[str, str]:
-    require(isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.In)
-            and isinstance(node.left, ast.Name) and isinstance(node.comparators[0], ast.Name),
-            "Expected binding of form alias in Entity")
+    require(
+        isinstance(node, ast.Compare)
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], ast.In)
+        and isinstance(node.left, ast.Name)
+        and isinstance(node.comparators[0], ast.Name),
+        "Expected binding of form alias in Entity",
+    )
     return node.left.id, node.comparators[0].id
 
 
 # ---------------------------------------------------------------- declarations
+
 
 def check_name(name: str, what: str) -> None:
     require(not keyword.iskeyword(name), f"{what} {name} is a Python keyword and cannot be referenced")
@@ -161,8 +191,7 @@ def parse_field(raw: str) -> Field:
     match = re.fullmatch(r"enum\s*\((.+)\)", base)
     if match:
         values = tuple(v.strip() for v in match.group(1).split(","))
-        require(all(re.fullmatch(NAME, v) for v in values) and len(set(values)) == len(values),
-                f"Invalid enum: {raw}")
+        require(all(re.fullmatch(NAME, v) for v in values) and len(set(values)) == len(values), f"Invalid enum: {raw}")
         for value in values:
             require(value not in RESERVED, f"Enum value {value} is reserved")
             check_name(value, "Enum value")
@@ -197,10 +226,10 @@ def parse_predicate(lines: list[Row], objective: bool = False) -> ast.expr:
         with at_line(inner_number):
             require(inner_indent > indent, "Quantifier body must be indented more than its header")
     inner = parse_predicate(lines[1:])
-    bound = ast.Compare(left=ast.Name(id=alias, ctx=ast.Load()),
-                        ops=[ast.In()], comparators=[ast.Name(id=entity, ctx=ast.Load())])
-    return tag(ast.Call(func=ast.Name(id=kind, ctx=ast.Load()), args=[bound, inner], keywords=[]),
-               number)
+    bound = ast.Compare(
+        left=ast.Name(id=alias, ctx=ast.Load()), ops=[ast.In()], comparators=[ast.Name(id=entity, ctx=ast.Load())]
+    )
+    return tag(ast.Call(func=ast.Name(id=kind, ctx=ast.Load()), args=[bound, inner], keywords=[]), number)
 
 
 def parse(source: str) -> Domain:
@@ -245,8 +274,7 @@ def declare(domain: Domain, checker: Checker, checks: list, head: str, number: i
         if kind == "entity":
             declare_entity(domain, checks, name, body)
             return
-        table = {"invariant": domain.invariants, "objective": domain.objectives,
-                 "evaluation": domain.evaluations}[kind]
+        table = {"invariant": domain.invariants, "objective": domain.objectives, "evaluation": domain.evaluations}[kind]
         require(name not in table, f"Duplicate {kind} {name}")
         predicate = parse_predicate(body, kind == "objective")
         table[name] = predicate
@@ -276,8 +304,7 @@ def declare(domain: Domain, checker: Checker, checks: list, head: str, number: i
             elif found := re.fullmatch(rf"set\s+({NAME})\s*\.\s*({NAME})\s*(\+=|-=|=)\s*(.+)", line):
                 alias, target, operator, rhs = found.groups()
                 effect = Effect(f"{alias}.{target}", operator, expression(rhs, line_number), line_number)
-                require(all(e.target != effect.target for e in cap.effects),
-                        f"Duplicate effect target {effect.target}")
+                require(all(e.target != effect.target for e in cap.effects), f"Duplicate effect target {effect.target}")
                 cap.effects.append(effect)
             else:
                 raise DomainError(f"Invalid capability clause: {line}")
@@ -304,8 +331,14 @@ def declare_entity(domain: Domain, checks: list, name: str, body: list[Row]) -> 
             spec = parse_field(raw_type)
             fields[key] = spec
             if spec.kind == "ref":
-                checks.append((number, lambda target=spec.values[0]: require(
-                    target in domain.entities, f"Unknown reference entity {target}")))
+                checks.append(
+                    (
+                        number,
+                        lambda target=spec.values[0]: require(
+                            target in domain.entities, f"Unknown reference entity {target}"
+                        ),
+                    )
+                )
     domain.entities[name] = fields
 
 
@@ -317,8 +350,9 @@ Known = frozenset[tuple[str, str]]  # (alias, field) pairs proven non-null
 def describe(t: Field) -> str:
     if t.kind == "const":
         return f"constant {t.values[0]}"
-    base = {"enum": lambda: f"enum({', '.join(t.values)})",
-            "ref": lambda: f"ref({t.values[0]})"}.get(t.kind, lambda: t.kind)()
+    base = {"enum": lambda: f"enum({', '.join(t.values)})", "ref": lambda: f"ref({t.values[0]})"}.get(
+        t.kind, lambda: t.kind
+    )()
     return base + ("?" if t.nullable else "")
 
 
@@ -347,15 +381,18 @@ def assignable(target: Field, value: Field) -> bool:
     if target.kind in ("int", "str", "bool"):
         return value.kind == target.kind
     if target.kind == "enum":
-        return (value.kind == "const" and value.values[0] in target.values
-                or value.kind == "enum" and set(value.values) <= set(target.values))
+        return (
+            value.kind == "const"
+            and value.values[0] in target.values
+            or value.kind == "enum"
+            and set(value.values) <= set(target.values)
+        )
     # ref: a reference to the same entity, or a string whose existence is checked at runtime.
     return value.kind == "ref" and value.values == target.values or value.kind == "str"
 
 
 def is_null(node: ast.expr) -> bool:
-    return (isinstance(node, ast.Name) and node.id == "null"
-            or isinstance(node, ast.Constant) and node.value is None)
+    return isinstance(node, ast.Name) and node.id == "null" or isinstance(node, ast.Constant) and node.value is None
 
 
 def facts(node: ast.expr, truth: bool) -> Known:
@@ -400,12 +437,16 @@ class Checker:
                 target = fields[name]
                 value = self.type(effect.expression, cap.parameters, known)
                 if effect.operator == "=":
-                    require(assignable(target, value),
-                            f"Cannot assign {describe(value)} to {effect.target} ({describe(target)})")
+                    require(
+                        assignable(target, value),
+                        f"Cannot assign {describe(value)} to {effect.target} ({describe(target)})",
+                    )
                 else:
-                    require(target.kind == "int" and (not target.nullable or (alias, name) in known),
-                            f"{effect.operator} needs an int target; {effect.target} is {describe(target)}"
-                            + (f" (guard it with requires {effect.target} != null)" if target.kind == "int" else ""))
+                    require(
+                        target.kind == "int" and (not target.nullable or (alias, name) in known),
+                        f"{effect.operator} needs an int target; {effect.target} is {describe(target)}"
+                        + (f" (guard it with requires {effect.target} != null)" if target.kind == "int" else ""),
+                    )
                     self.integer(effect.expression, value)
 
     def boolean(self, node: ast.expr, scope: dict[str, str], known: Known) -> None:
@@ -464,13 +505,15 @@ class Checker:
             return INT
         if isinstance(node, ast.Compare):
             left, left_type = node.left, self.type(node.left, scope, known)
-            for op, right in zip(node.ops, node.comparators):
+            for op, right in zip(node.ops, node.comparators, strict=True):
                 require(not isinstance(op, ast.In), "Membership is only valid in a quantifier binder")
                 right_type = self.type(right, scope, known)
                 if isinstance(op, (ast.Eq, ast.NotEq)):
-                    require(comparable(left_type, right_type),
-                            f"Cannot compare {describe(left_type)} with {describe(right_type)}: "
-                            f"{ast.unparse(left)} vs {ast.unparse(right)}")
+                    require(
+                        comparable(left_type, right_type),
+                        f"Cannot compare {describe(left_type)} with {describe(right_type)}: "
+                        f"{ast.unparse(left)} vs {ast.unparse(right)}",
+                    )
                 else:
                     self.integer(left, left_type)
                     self.integer(right, right_type)
@@ -501,6 +544,7 @@ class Checker:
 
 # ---------------------------------------------------------------- evaluation
 
+
 def boolean(value: Any) -> bool:
     require(type(value) is bool, "Predicate must be boolean")
     return value
@@ -513,8 +557,10 @@ def integer(value: Any) -> int:
 
 def evaluate(node: ast.expr, domain: Domain, state: State, scope: Scope | None = None) -> Any:
     scope = {} if scope is None else scope
+
     def visit(child: ast.expr) -> Any:
         return evaluate(child, domain, state, scope)
+
     if isinstance(node, ast.Constant):
         return node.value
     if isinstance(node, ast.Name):
@@ -540,7 +586,7 @@ def evaluate(node: ast.expr, domain: Domain, state: State, scope: Scope | None =
         return left * right
     if isinstance(node, ast.Compare):
         lhs = visit(node.left)
-        for op, rhs_node in zip(node.ops, node.comparators):
+        for op, rhs_node in zip(node.ops, node.comparators, strict=True):
             rhs = visit(rhs_node)
             if isinstance(op, (ast.Eq, ast.NotEq)):
                 eq = type(lhs) is type(rhs) and lhs == rhs
@@ -566,6 +612,7 @@ def evaluate(node: ast.expr, domain: Domain, state: State, scope: Scope | None =
         if name == "implies":
             return not boolean(visit(node.args[0])) or boolean(visit(node.args[1]))
         alias, entity = binder(node.args[0])
+
         def values():
             for entity_id in sorted(state[entity]):
                 nested = {**scope, alias: (entity, entity_id)}
@@ -574,6 +621,7 @@ def evaluate(node: ast.expr, domain: Domain, state: State, scope: Scope | None =
                         yield integer(evaluate(node.args[1], domain, state, nested))
                 else:
                     yield boolean(evaluate(node.args[1], domain, state, nested))
+
         if name == "forall":
             return all(values())
         if name == "exists":

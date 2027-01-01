@@ -1,4 +1,5 @@
 """CLI for the Intent DSL prototype (Python 3.11+, standard library only)."""
+
 import argparse
 import json
 import sqlite3
@@ -30,18 +31,29 @@ def main() -> int:
             revision, state = journal.snapshot()
             if args.command == "plan":
                 proposed = plan(domain, state, args.objective, args.max_states)
-                output = {"at_revision": revision, "objective": args.objective,
-                          "states_examined": proposed.states_examined, "plan": [str(a) for a in proposed.actions]}
+                output = {
+                    "at_revision": revision,
+                    "objective": args.objective,
+                    "states_examined": proposed.states_examined,
+                    "plan": [str(a) for a in proposed.actions],
+                }
             elif args.command == "run":
                 committed = run(journal, args.objective, args.max_states)
                 revision, state = journal.snapshot()
-                output = {"revision": revision, "objective": args.objective,
-                          "achieved": achieved(domain, state, args.objective),
-                          "executed": [str(a) for a in committed], "evaluations": evaluations(domain, state)}
+                output = {
+                    "revision": revision,
+                    "objective": args.objective,
+                    "achieved": achieved(domain, state, args.objective),
+                    "executed": [str(a) for a in committed],
+                    "evaluations": evaluations(domain, state),
+                }
             elif args.command == "status":
-                output = {"revision": revision, "state": state,
-                          "objectives": {name: achieved(domain, state, name) for name in domain.objectives},
-                          "evaluations": evaluations(domain, state)}
+                output = {
+                    "revision": revision,
+                    "state": state,
+                    "objectives": {name: achieved(domain, state, name) for name in domain.objectives},
+                    "evaluations": evaluations(domain, state),
+                }
             else:
                 output = journal.events()
             print(json.dumps(output, indent=2))

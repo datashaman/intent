@@ -6,8 +6,19 @@ import unittest
 from pathlib import Path
 
 from intent_runtime.language import DomainError, Rejected, evaluate, expression, parse
-from intent_runtime.runtime import (Action, Conflict, Journal, NoPlan, SearchLimit,
-                                    achieved, evaluations, plan, run, transition, validate_state)
+from intent_runtime.runtime import (
+    Action,
+    Conflict,
+    Journal,
+    NoPlan,
+    SearchLimit,
+    achieved,
+    evaluations,
+    plan,
+    run,
+    transition,
+    validate_state,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -54,9 +65,11 @@ class RuntimeTests(unittest.TestCase):
 
     def test_illegal_actions_never_mutate_input(self):
         original = copy.deepcopy(self.seed)
-        for invalid in [action("ship", order="A-small"),
-                        action("reserve", order="C-unpaid", stock="south"),
-                        action("reserve", order="B-large", stock="south")]:
+        for invalid in [
+            action("ship", order="A-small"),
+            action("reserve", order="C-unpaid", stock="south"),
+            action("reserve", order="B-large", stock="south"),
+        ]:
             with self.assertRaises(Rejected):
                 transition(self.domain, self.seed, invalid)
             self.assertEqual(original, self.seed)
@@ -115,8 +128,9 @@ class RuntimeTests(unittest.TestCase):
                 Journal(db, self.source + "\n# different", self.domain, self.seed)
 
     def test_implies_call_form_matches_infix_form(self):
-        call = self.source.replace("order.paid implies order.status == shipped",
-                                   "implies(order.paid, order.status == shipped)")
+        call = self.source.replace(
+            "order.paid implies order.status == shipped", "implies(order.paid, order.status == shipped)"
+        )
         self.assertNotEqual(call, self.source)
         domain = parse(call)
         self.assertEqual(len(plan(domain, self.seed, "fulfil_orders").actions), 6)
@@ -157,22 +171,29 @@ class RuntimeTests(unittest.TestCase):
 
     def test_quantifiers_over_no_records(self):
         empty = {**self.seed, "Order": {}}
-        results = [evaluate(expression(source), self.domain, empty)
-                   for source in ("forall(o in Order, false)", "exists(o in Order, true)",
-                                  "sum_where(o in Order, o.quantity, true)")]
+        results = [
+            evaluate(expression(source), self.domain, empty)
+            for source in (
+                "forall(o in Order, false)",
+                "exists(o in Order, true)",
+                "sum_where(o in Order, o.quantity, true)",
+            )
+        ]
         self.assertEqual(results, [True, False, 0])
 
     def test_aliased_parameters_cannot_write_same_field(self):
-        source = "\n".join([
-            "domain transfers",
-            "entity Account:",
-            "    balance: int",
-            "capability transfer(source: Account, target: Account):",
-            "    requires source.balance > 0",
-            "    set source.balance -= 1",
-            "    set target.balance += 1",
-            "    emits Transferred",
-        ])
+        source = "\n".join(
+            [
+                "domain transfers",
+                "entity Account:",
+                "    balance: int",
+                "capability transfer(source: Account, target: Account):",
+                "    requires source.balance > 0",
+                "    set source.balance -= 1",
+                "    set target.balance += 1",
+                "    emits Transferred",
+            ]
+        )
         domain = parse(source)
         seed = {"Account": {"a": {"balance": 1}, "b": {"balance": 0}}}
         with self.assertRaisesRegex(Rejected, "aliased effects"):
@@ -181,17 +202,19 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(moved["Account"], {"a": {"balance": 0}, "b": {"balance": 1}})
 
     # Static checking (SPEC §5). TYPED is a small domain with nullable fields and two enums.
-    TYPED = "\n".join([
-        "domain typed",
-        "entity Task:",
-        "    state: enum(open, done)",
-        "    priority: int?",
-        "    owner: ref(Person)?",
-        "entity Person:",
-        "    mood: enum(happy, sad)",
-        "    handle: str",
-        "",
-    ])
+    TYPED = "\n".join(
+        [
+            "domain typed",
+            "entity Task:",
+            "    state: enum(open, done)",
+            "    priority: int?",
+            "    owner: ref(Person)?",
+            "entity Person:",
+            "    mood: enum(happy, sad)",
+            "    handle: str",
+            "",
+        ]
+    )
 
     def assertRejectsSpec(self, body, message):
         with self.assertRaisesRegex(DomainError, message):
@@ -199,12 +222,17 @@ class RuntimeTests(unittest.TestCase):
 
     def test_enum_constants_are_scoped_to_their_enum(self):
         parse(self.TYPED + "invariant ok:\n    forall t in Task:\n        t.state != done or true\n")
-        self.assertRejectsSpec("invariant x:\n    forall t in Task:\n        t.state != happy\n",
-                               "Cannot compare enum\\(open, done\\) with constant happy")
-        self.assertRejectsSpec("invariant x:\n    forall t in Task:\n        t.state != 'open'\n",
-                               "Cannot compare enum\\(open, done\\) with str")
-        self.assertRejectsSpec("capability c(t: Task):\n    set t.state = happy\n    emits E\n",
-                               "Cannot assign constant happy to t.state")
+        self.assertRejectsSpec(
+            "invariant x:\n    forall t in Task:\n        t.state != happy\n",
+            "Cannot compare enum\\(open, done\\) with constant happy",
+        )
+        self.assertRejectsSpec(
+            "invariant x:\n    forall t in Task:\n        t.state != 'open'\n",
+            "Cannot compare enum\\(open, done\\) with str",
+        )
+        self.assertRejectsSpec(
+            "capability c(t: Task):\n    set t.state = happy\n    emits E\n", "Cannot assign constant happy to t.state"
+        )
 
     def test_expressions_are_statically_typed(self):
         for body, message in [
@@ -212,29 +240,42 @@ class RuntimeTests(unittest.TestCase):
             ("invariant x:\n    forall t in Task:\n        t.priority == true\n", "Cannot compare int\\? with bool"),
             ("invariant x:\n    forall p in Person:\n        p.handle != null\n", "Cannot compare str with null"),
             ("invariant x:\n    forall p in Person:\n        p.handle + 1 > 0\n", "Expected int, got str"),
-            ("capability c(t: Task, u: Task):\n    set t.owner = u.id\n    emits E\n",
-             "Cannot assign ref\\(Task\\) to t.owner"),
+            (
+                "capability c(t: Task, u: Task):\n    set t.owner = u.id\n    emits E\n",
+                "Cannot assign ref\\(Task\\) to t.owner",
+            ),
         ]:
             with self.subTest(body=body):
                 self.assertRejectsSpec(body, message)
 
     def test_nullable_fields_require_a_guard(self):
-        self.assertRejectsSpec("invariant x:\n    forall t in Task:\n        t.priority > 0\n",
-                               "t.priority may be null; guard it")
-        self.assertRejectsSpec("capability bump(t: Task):\n    set t.priority += 1\n    emits E\n",
-                               "guard it with requires t.priority != null")
-        for guarded in ["t.priority != null and t.priority > 0",
-                        "t.priority == null or t.priority > 0",
-                        "t.priority != null implies t.priority > 0",
-                        "not (t.priority == null) and t.priority > 0"]:
+        self.assertRejectsSpec(
+            "invariant x:\n    forall t in Task:\n        t.priority > 0\n", "t.priority may be null; guard it"
+        )
+        self.assertRejectsSpec(
+            "capability bump(t: Task):\n    set t.priority += 1\n    emits E\n",
+            "guard it with requires t.priority != null",
+        )
+        for guarded in [
+            "t.priority != null and t.priority > 0",
+            "t.priority == null or t.priority > 0",
+            "t.priority != null implies t.priority > 0",
+            "not (t.priority == null) and t.priority > 0",
+        ]:
             with self.subTest(guarded=guarded):
                 parse(self.TYPED + f"invariant x:\n    forall t in Task:\n        {guarded}\n")
         parse(self.TYPED + "invariant x:\n    sum_where(t in Task, t.priority, t.priority != null) >= 0\n")
-        domain = parse(self.TYPED + "capability bump(t: Task):\n    requires t.priority != null\n"
-                                    "    set t.priority += 1\n    emits Bumped\n")
-        seed = {"Task": {"t1": {"state": "open", "priority": None, "owner": None},
-                         "t2": {"state": "open", "priority": 1, "owner": None}},
-                "Person": {}}
+        domain = parse(
+            self.TYPED + "capability bump(t: Task):\n    requires t.priority != null\n"
+            "    set t.priority += 1\n    emits Bumped\n"
+        )
+        seed = {
+            "Task": {
+                "t1": {"state": "open", "priority": None, "owner": None},
+                "t2": {"state": "open", "priority": 1, "owner": None},
+            },
+            "Person": {},
+        }
         with self.assertRaises(Rejected):
             transition(domain, seed, action("bump", t="t1"))
         bumped, _ = transition(domain, seed, action("bump", t="t2"))
@@ -256,7 +297,10 @@ class RuntimeTests(unittest.TestCase):
 
     def test_errors_report_the_offending_line(self):
         for old, new in [
-            ("        stock.capacity >= 0 and stock.available >= 0", "        stock.capacity >= 0 and stock.available >= nope"),
+            (
+                "        stock.capacity >= 0 and stock.available >= 0",
+                "        stock.capacity >= 0 and stock.available >= nope",
+            ),
             ("    set order.stock = stock.id", "    set order.stock = order.quantity"),
             ("    stock: ref(Stock)?", "    stock: ref(Stok)?"),
             ("    requires stock.sku == order.sku", "    requires stock.sku == order.paid"),
@@ -268,19 +312,24 @@ class RuntimeTests(unittest.TestCase):
                 parse(source)
 
     def test_whitespace_in_headers_is_flexible(self):
-        domain = parse(self.TYPED + "\n".join([
-            "capability  assign ( t :Task ,p: Person ) :",
-            "    requires   t.state == open",
-            "    set t . owner  =  p.id",
-            "    emits   Assigned",
-            "invariant   owned :",
-            "    forall  t  in  Task :",
-            "        t.state == done implies t.owner != null",
-            "entity  Note :",
-            "    about :  ref( Task ) ?",
-            "    kind: enum( memo , todo )",
-            "",
-        ]))
+        domain = parse(
+            self.TYPED
+            + "\n".join(
+                [
+                    "capability  assign ( t :Task ,p: Person ) :",
+                    "    requires   t.state == open",
+                    "    set t . owner  =  p.id",
+                    "    emits   Assigned",
+                    "invariant   owned :",
+                    "    forall  t  in  Task :",
+                    "        t.state == done implies t.owner != null",
+                    "entity  Note :",
+                    "    about :  ref( Task ) ?",
+                    "    kind: enum( memo , todo )",
+                    "",
+                ]
+            )
+        )
         self.assertEqual(domain.capabilities["assign"].parameters, {"t": "Task", "p": "Person"})
         self.assertEqual(domain.entities["Note"]["about"].nullable, True)
         self.assertEqual(domain.entities["Note"]["kind"].values, ("memo", "todo"))

@@ -1,4 +1,5 @@
 """Deterministic transition engine, bounded planner, and SQLite journal."""
+
 from __future__ import annotations
 
 import copy
@@ -11,8 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .language import (Domain, DomainError, Rejected, State, boolean, evaluate,
-                       integer, require)
+from .language import Domain, DomainError, Rejected, State, boolean, evaluate, integer, require
 
 
 @dataclass(frozen=True)
@@ -53,17 +53,19 @@ def validate_state(domain: Domain, state: State) -> None:
         require(type(records) is dict, f"{entity}: expected object keyed by IDs")
         for entity_id, record in records.items():
             require(type(entity_id) is str and bool(entity_id), f"{entity}: invalid ID")
-            require(type(record) is dict and set(record) == set(fields),
-                    f"{entity}/{entity_id}: field mismatch")
+            require(type(record) is dict and set(record) == set(fields), f"{entity}/{entity_id}: field mismatch")
             for name, spec in fields.items():
                 value = record[name]
                 if value is None:
                     require(spec.nullable, f"{entity}/{entity_id}.{name}: not nullable")
                     continue
-                valid = {"int": type(value) is int, "str": type(value) is str,
-                         "bool": type(value) is bool,
-                         "enum": type(value) is str and value in spec.values,
-                         "ref": type(value) is str}[spec.kind]
+                valid = {
+                    "int": type(value) is int,
+                    "str": type(value) is str,
+                    "bool": type(value) is bool,
+                    "enum": type(value) is str and value in spec.values,
+                    "ref": type(value) is str,
+                }[spec.kind]
                 require(valid, f"{entity}/{entity_id}.{name}: invalid {spec.kind}")
                 if spec.kind == "ref" and value not in state[spec.values[0]]:
                     # Data-dependent, like an invariant: an illegal state, not a spec error.
@@ -78,7 +80,7 @@ def actions(domain: Domain, state: State):
         aliases = list(cap.parameters)
         choices = [sorted(state[entity]) for entity in cap.parameters.values()]
         for ids in itertools.product(*choices):
-            yield Action(cap.name, tuple(zip(aliases, ids)))
+            yield Action(cap.name, tuple(zip(aliases, ids, strict=True)))
 
 
 def transition(domain: Domain, state: State, action: Action) -> tuple[State, list[dict[str, Any]]]:
@@ -86,8 +88,7 @@ def transition(domain: Domain, state: State, action: Action) -> tuple[State, lis
     require(action.capability in domain.capabilities, "Unknown capability")
     cap = domain.capabilities[action.capability]
     bindings = dict(action.bindings)
-    require(len(bindings) == len(action.bindings) and set(bindings) == set(cap.parameters),
-            "Wrong capability bindings")
+    require(len(bindings) == len(action.bindings) and set(bindings) == set(cap.parameters), "Wrong capability bindings")
     scope = {}
     for alias, entity in cap.parameters.items():
         require(bindings[alias] in state[entity], f"Unknown {entity} ID: {bindings[alias]}")
@@ -124,8 +125,7 @@ def achieved(domain: Domain, state: State, objective: str) -> bool:
 
 
 def evaluations(domain: Domain, state: State) -> dict[str, bool]:
-    return {name: boolean(evaluate(expr, domain, state))
-            for name, expr in domain.evaluations.items()}
+    return {name: boolean(evaluate(expr, domain, state)) for name, expr in domain.evaluations.items()}
 
 
 def plan(domain: Domain, start: State, objective: str, max_states: int = 10000) -> Plan:
@@ -156,6 +156,7 @@ def plan(domain: Domain, start: State, objective: str, max_states: int = 10000) 
 
 class Journal:
     """Stores a snapshot and an append-only event per committed transition."""
+
     def __init__(self, filename: str | Path, specification: str, domain: Domain, seed: State):
         self.connection = sqlite3.connect(filename, isolation_level=None)
         try:
@@ -194,7 +195,8 @@ class Journal:
 
     def snapshot(self) -> tuple[int, State]:
         revision, state = self.connection.execute(
-            "SELECT revision, state FROM runtime_state WHERE singleton=1").fetchone()
+            "SELECT revision, state FROM runtime_state WHERE singleton=1"
+        ).fetchone()
         return revision, json.loads(state)
 
     def commit(self, action: Action, expected_revision: int) -> int:
@@ -206,10 +208,13 @@ class Journal:
             new_state, changes = transition(self.domain, state, action)
             cap = self.domain.capabilities[action.capability]
             revision += 1
-            self.connection.execute("UPDATE runtime_state SET revision=?, state=? WHERE singleton=1",
-                                    (revision, canonical(new_state)))
-            self.connection.execute("INSERT INTO events(revision,name,capability,bindings,changes) VALUES (?,?,?,?,?)",
-                                    (revision, cap.event, action.capability, json.dumps(dict(action.bindings)), json.dumps(changes)))
+            self.connection.execute(
+                "UPDATE runtime_state SET revision=?, state=? WHERE singleton=1", (revision, canonical(new_state))
+            )
+            self.connection.execute(
+                "INSERT INTO events(revision,name,capability,bindings,changes) VALUES (?,?,?,?,?)",
+                (revision, cap.event, action.capability, json.dumps(dict(action.bindings)), json.dumps(changes)),
+            )
             self.connection.execute("COMMIT")
             return revision
         except BaseException:
@@ -217,10 +222,20 @@ class Journal:
             raise
 
     def events(self) -> list[dict[str, Any]]:
-        rows = self.connection.execute("SELECT revision,name,capability,bindings,changes,committed_at FROM events ORDER BY revision")
-        return [{"revision": rev, "event": name, "capability": capability, "bindings": json.loads(bindings),
-                 "changes": json.loads(changes), "committed_at": at}
-                for rev, name, capability, bindings, changes, at in rows]
+        rows = self.connection.execute(
+            "SELECT revision,name,capability,bindings,changes,committed_at FROM events ORDER BY revision"
+        )
+        return [
+            {
+                "revision": rev,
+                "event": name,
+                "capability": capability,
+                "bindings": json.loads(bindings),
+                "changes": json.loads(changes),
+                "committed_at": at,
+            }
+            for rev, name, capability, bindings, changes, at in rows
+        ]
 
     def close(self) -> None:
         self.connection.close()
@@ -232,8 +247,7 @@ class Journal:
         self.close()
 
 
-def run(journal: Journal, objective: str, max_states: int = 10000,
-        max_conflicts: int = 3) -> list[Action]:
+def run(journal: Journal, objective: str, max_states: int = 10000, max_conflicts: int = 3) -> list[Action]:
     """Resume from durable state and replan after concurrent modifications."""
     committed = []
     conflicts = 0
