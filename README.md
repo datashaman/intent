@@ -1,5 +1,7 @@
 # Intent — executable domain language (v0.1)
 
+[![Test](https://github.com/datashaman/intent/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/datashaman/intent/actions/workflows/test.yml)
+
 **Experiment:** can business declaratives determine executable application behaviour without a predefined workflow?
 
 Intent is a small, dependency-free Python interpreter for a readable domain-specific language. It deliberately contains no AI, user interface, HTTP API, or domain-specific Python application code.
