@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from .independence import Independence
 from .language import (
     Checker,
     Domain,
@@ -42,8 +43,7 @@ class Action:
 class Plan:
     actions: tuple[Action, ...]
     states_examined: int
-    reduced: bool = False  # found by the fill-order reduced search (see fill_order)
-    solver: str = "builtin"  # "clingo" if that solver chose the fills (states_examined is then 0)
+    method: str = "full"  # how it was found: "full", "independence", "fill-order" or "clingo" (see plan)
 
 
 class NoPlan(DomainError):
@@ -233,14 +233,14 @@ def plan(
 ) -> Plan:
     """Shortest legal plan. Every step is a checked, legal transition.
 
-    In a fill domain (see fill_order) goal fields are first tried in one fixed order, depth-first, instead
-    of in every interleaving. Fills can still depend on each other through preconditions and invariants, so
-    that search may miss plans: if it finds none, the full breadth-first search decides. Hitting the limit
-    is final, because the reduced search never examines more states than the full one: it visits a subset
-    of the incomplete states, and breadth-first visits all of those before any complete state.
+    The methods, in the order they are tried:
 
-    With ``solver="clingo"``, fill domains are first given to clingo for up to ``time_limit`` seconds (see
-    solve_fills). Everything else, including any fill domain it cannot settle, uses the search above.
+    - ``clingo``, only with ``solver="clingo"``: gives fill domains to that solver (see solve_fills).
+    - ``fill-order``: in a fill domain (see fill_order), tries goal fields in one fixed order, depth-first.
+      Fills can depend on each other, so this may miss plans; if it finds none, the next method decides.
+    - ``independence``: breadth-first, skipping redundant orderings of independent actions (see
+      Independence). It finds a shortest plan whenever there is one, so its "no plan" is final.
+    - ``full``, only with ``reduce=False``: breadth-first over every legal action.
     """
     require(max_states > 0, "Search limit must be positive")
     require(objective in domain.objectives, f"Unknown objective: {objective}")
@@ -253,18 +253,35 @@ def plan(
         solved = solve_fills(domain, start, objective, fillers, time_limit)
         if solved is not None:
             return solved
-    if reduce and fillers is not None:
+
+    def attempt(state: State, action: Action) -> State | None:
+        try:
+            return transition(domain, state, action)[0]
+        except Rejected:
+            return None
+
+    def legal(state: State, candidates):
+        return [(action, after) for action in candidates if (after := attempt(state, action)) is not None]
+
+    if not reduce:
+        return search(domain, start, objective, max_states, lambda state: legal(state, actions(domain, state)))
+    if fillers is not None:
 
         def fills(state: State):
-            return filling_actions(domain, state, fillers)
+            return legal(state, filling_actions(domain, state, fillers))
 
         try:
             found = search(domain, start, objective, max_states, fills, depth_first=True)
-            return replace(found, reduced=True)
+            return replace(found, method="fill-order")
         except NoPlan as exc:
             examined = exc.states_examined
-    found = search(domain, start, objective, max_states, lambda state: actions(domain, state))
-    return replace(found, states_examined=examined + found.states_examined)
+    independence = Independence(domain, start, objective, actions(domain, start))
+
+    def independent(state: State):
+        return independence.successors(state, lambda action: attempt(state, action))
+
+    found = search(domain, start, objective, max_states, independent)
+    return replace(found, states_examined=examined + found.states_examined, method="independence")
 
 
 def solve_fills(domain: Domain, start: State, objective: str, fillers, time_limit: float) -> Plan | None:
@@ -274,7 +291,7 @@ def solve_fills(domain: Domain, start: State, objective: str, fillers, time_limi
     it rests on the solver and the translation, since there is nothing to replay.
     """
     if achieved(domain, start, objective):
-        return Plan((), 0, solver="clingo")
+        return Plan((), 0, method="clingo")
     try:
         fills = finished_state(domain, start, fillers, time_limit)
     except Unsupported:
@@ -299,11 +316,12 @@ def solve_fills(domain: Domain, start: State, objective: str, fillers, time_limi
             state, _ = transition(domain, state, step)
     except Rejected:
         return None  # a legal finished state, but not reachable in this order
-    return Plan(tuple(steps), 0, solver="clingo") if achieved(domain, state, objective) else None
+    return Plan(tuple(steps), 0, method="clingo") if achieved(domain, state, objective) else None
 
 
 def search(domain: Domain, start: State, objective: str, max_states: int, successors, depth_first=False) -> Plan:
-    """Graph search from ``start``. Breadth-first finds a shortest plan in any domain. Depth-first is used
+    """Graph search from ``start``; ``successors`` gives the legal (action, next state) pairs to try.
+    Breadth-first finds a shortest plan in any domain. Depth-first is used
     only where every plan has the same length (fill domains), so the first plan it finds is also shortest;
     it explores successors in the given order, so the result is deterministic."""
     frontier = deque([(start, ())])
@@ -317,11 +335,7 @@ def search(domain: Domain, start: State, objective: str, max_states: int, succes
         if achieved(domain, state, objective):
             return Plan(path, examined)
         children = []
-        for action in successors(state):
-            try:
-                successor, _ = transition(domain, state, action)
-            except Rejected:
-                continue
+        for action, successor in successors(state):
             key = canonical(successor)
             if key not in visited:
                 visited.add(key)

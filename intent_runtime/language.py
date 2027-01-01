@@ -1,4 +1,4 @@
-"""Parser, static type checker and safe expression evaluator for Intent v0.1.
+"""Parser, static type checker and safe expression evaluator for Intent.
 
 No source expression is evaluated as Python code.
 """

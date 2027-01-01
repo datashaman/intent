@@ -375,7 +375,7 @@ class AnalysisTests(unittest.TestCase):
         analysis = analyse(domain, seed, "fulfil_orders")
         self.assertEqual(analysis.classification, "constrained")
         self.assertEqual(analysis.dead_ends, (DeadEnd((), action("reserve", order="A-small", stock="north")),))
-        self.assertEqual(analysis.plan, plan(domain, seed, "fulfil_orders").actions)
+        self.assertEqual(analysis.plan, plan(domain, seed, "fulfil_orders", reduce=False).actions)
         self.assertGreater(analysis.decision_points, 0)
         self.assertEqual(original, seed)
 
@@ -567,7 +567,7 @@ objective filled:
         _, domain, seed = load("rostering")
         reduced = plan(domain, seed, "roster_filled")
         full = plan(domain, seed, "roster_filled", reduce=False)
-        self.assertEqual((reduced.reduced, full.reduced), (True, False))
+        self.assertEqual((reduced.method, full.method), ("fill-order", "full"))
         self.assertEqual(len(reduced.actions), len(full.actions))
         self.assertLess(reduced.states_examined * 10, full.states_examined)
 
@@ -580,7 +580,7 @@ objective filled:
         )
         seed = {"Slot": {name: {"value": None} for name in "abc"}, "Filler": {"x": {"size": 1}}}
         found = plan(domain, seed, "filled")
-        self.assertFalse(found.reduced)
+        self.assertEqual(found.method, "independence")
         self.assertEqual([dict(a.bindings)["slot"] for a in found.actions], ["b", "c", "a"])
 
     def test_agrees_with_full_search_on_random_rosters(self):
@@ -710,7 +710,7 @@ objective done:
     def test_settles_an_impossible_roster_the_builtin_planner_cannot(self):
         _, domain, seed = load("rostering")
         found = plan(domain, seed, "roster_filled", solver="clingo")
-        self.assertEqual((found.solver, len(found.actions)), ("clingo", 6))
+        self.assertEqual((found.method, len(found.actions)), ("clingo", 6))
         workers = {f"w{i}": {"senior": i < 4, "max_shifts": 1 if i < 4 else 3} for i in range(10)}
         shifts = {
             f"d{day}-{period}": {"day": day, "period": period, "needs_senior": period == "night", "worker": None}
@@ -735,17 +735,17 @@ objective done:
         ]:
             with self.subTest(label):
                 found = plan(parse(source), {"Slot": slots, "Filler": {"x": {"size": size}}}, "filled", solver="clingo")
-                self.assertEqual((found.solver, len(found.actions)), ("builtin", 3))
+                self.assertEqual((found.method == "clingo", len(found.actions)), (False, 3))
 
     def test_run_from_the_command_line(self):
         with tempfile.TemporaryDirectory() as directory:
             arguments = ["--spec", ROOT / "examples" / "rostering.intent", "--db", Path(directory) / "r.db"]
-            for command, key in (("plan", "solver"), ("run", "achieved")):
+            for command, key in (("plan", "method"), ("run", "achieved")):
                 result = CommandLineTests.intent(
                     self, *arguments, command, "roster_filled", "--solver", "clingo", cwd=ROOT
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout)[key], {"solver": "clingo", "achieved": True}[key])
+                self.assertEqual(json.loads(result.stdout)[key], {"method": "clingo", "achieved": True}[key])
 
 
 class SolverFallbackTests(unittest.TestCase):
@@ -755,7 +755,7 @@ class SolverFallbackTests(unittest.TestCase):
         _, domain, seed = load()
         with mock.patch.dict(sys.modules, {"clingo": None}):
             found = plan(domain, seed, "fulfil_orders", solver="clingo")
-        self.assertEqual((found.solver, found.actions), ("builtin", plan(domain, seed, "fulfil_orders").actions))
+        self.assertEqual((found.method, found.actions), ("independence", plan(domain, seed, "fulfil_orders").actions))
 
     def test_missing_clingo_timeouts_and_bad_options_are_clear_errors(self):
         _, domain, seed = load("rostering")
@@ -770,6 +770,104 @@ class SolverFallbackTests(unittest.TestCase):
             plan(domain, seed, "roster_filled", solver="magic")
         with self.assertRaisesRegex(DomainError, "Time limit"):
             plan(domain, seed, "roster_filled", solver="clingo", time_limit=0)
+
+
+class IndependenceTests(unittest.TestCase):
+    """SPEC 9.1.3: skipping redundant orderings must not change whether a plan exists, or its length."""
+
+    def switches(self, rng, fields):
+        """A random puzzle: switches coupled through preconditions and invariants."""
+
+        def literal(alias, but=""):
+            return f"{rng.choice(['', 'not '])}{alias}.{rng.choice([f for f in fields if f != but])}"
+
+        lines = ["domain switches", "entity S:", *(f"    {f}: bool" for f in fields)]
+        for name in fields:
+            for value in ("true", "false"):
+                if value == "false" and rng.random() < 0.4:
+                    continue
+                lines.append(f"capability {name}_{value}(s: S, o: S):")
+                lines += [f"    requires {literal(rng.choice('so'), name)}" for _ in range(rng.choice([0, 0, 1, 2]))]
+                lines += [f"    set s.{name} = {value}", "    emits Switched"]
+        for i in range(rng.randint(0, 3)):
+            lines += [f"invariant i{i}:", "    forall s in S:", f"        {literal('s')} implies {literal('s')}"]
+        if rng.random() < 0.3:
+            lines += ["invariant few:", f"    sum_where(s in S, 1, {literal('s')}) <= 1"]
+        goal = [f"s.{f}" for f in rng.sample(fields, rng.randint(1, 3))]
+        if rng.random() < 0.4:
+            goal.append(f"({literal('s')} or {literal('s')})")
+        lines += ["objective o:", "    ensure forall s in S:", f"        {' and '.join(goal)}"]
+        return "\n".join(lines)
+
+    def test_agrees_with_full_search_on_random_puzzles(self):
+        rng, lengths = random.Random(0), []
+        while len(lengths) < 500:
+            fields = "abcd"[: rng.choice([3, 4])]
+            source = self.switches(rng, fields)
+            domain = parse(source)
+            records = "xy"[: rng.choice([1, 1, 1, 2])] if len(fields) == 3 else "x"
+            state = {"S": {r: {f: rng.random() < 0.15 for f in fields} for r in records}}
+            try:
+                validate_state(domain, state)
+            except Rejected:
+                continue
+            found = []
+            for reduce in (False, True):
+                try:
+                    found.append(len(plan(domain, state, "o", reduce=reduce).actions))
+                except NoPlan:
+                    found.append(None)
+            self.assertEqual(*found, f"{source}\n{state}")
+            lengths.append(found[0])
+        self.assertGreater(lengths.count(None), 50)
+        self.assertGreater(sum(1 for n in lengths if n and n >= 4), 20)  # long enough for order to matter
+
+    def test_interference_through_an_invariant_is_respected(self):
+        # Switching x on is legal at once, but the invariant then rules out z, which y needs first.
+        domain = parse("""domain d
+entity S:
+    x: bool
+    y: bool
+    z: bool
+capability x_on(s: S):
+    set s.x = true
+    emits X
+capability z_on(s: S):
+    set s.z = true
+    emits Z
+capability z_off(s: S):
+    set s.z = false
+    emits Z
+capability y_on(s: S):
+    requires s.z
+    set s.y = true
+    emits Y
+invariant x_blocks_z:
+    forall s in S:
+        s.x implies not s.z
+objective both:
+    ensure forall s in S:
+        s.x and s.y
+""")
+        found = plan(domain, {"S": {"one": {"x": False, "y": False, "z": False}}}, "both")
+        self.assertEqual(found.method, "independence")
+        self.assertEqual([a.capability for a in found.actions], ["z_on", "y_on", "z_off", "x_on"])
+
+    def test_independent_orders_are_not_interleaved(self):
+        _, domain, seed = load()
+        seed["Order"] = {
+            f"o{i}": {"sku": "WIDGET", "quantity": 1, "paid": True, "status": "pending", "stock": None}
+            for i in range(4)
+        }
+        found, full = (plan(domain, seed, "fulfil_orders", reduce=reduce) for reduce in (True, False))
+        self.assertEqual(len(found.actions), len(full.actions))
+        self.assertLess(found.states_examined * 4, full.states_examined)
+        # Nothing links reserved orders any more, so they are finished one at a time.
+        state = seed
+        for i in range(4):
+            stock = "north" if i < 2 else "south"
+            state, _ = transition(domain, state, action("reserve", order=f"o{i}", stock=stock))
+        self.assertEqual(plan(domain, state, "fulfil_orders").states_examined, 9)
 
 
 if __name__ == "__main__":

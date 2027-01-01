@@ -1,4 +1,4 @@
-# Intent — executable domain language (v0.1)
+# Intent — executable domain language (v0.2)
 
 [![Test](https://github.com/datashaman/intent/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/datashaman/intent/actions/workflows/test.yml)
 
@@ -46,10 +46,10 @@ A greedy allocation of the small order to north prevents the large order from pr
 
 ```
 reserve(order=A-small, stock=south)
-reserve(order=B-large, stock=north)
 pack(order=A-small)
-pack(order=B-large)
 ship(order=A-small)
+reserve(order=B-large, stock=north)
+pack(order=B-large)
 ship(order=B-large)
 ```
 
@@ -92,17 +92,28 @@ The planner produces a valid roster in which everyone gets at least one shift. `
 
 Rostering only ever fills empty fields, so every complete roster takes the same number of steps. The planner detects such domains ([SPEC.md §9.1.1](SPEC.md#911-fill-domains)) and fills shifts in one fixed order, depth-first, instead of trying every order. Times are from one machine and indicative only:
 
-| Roster | Full search | Reduced search |
+| Roster | Every order | Fixed order |
 |---|---:|---:|
 | 3 days, 6 shifts, 4 workers | 1,648 states, 2.5 s | 7 states, < 0.1 s |
 | 4 days, 8 shifts, 4 workers | 19,506 states, 53 s | 9 states, < 0.1 s |
 | 7 days, 14 shifts, 10 workers | not attempted | 15 states, 0.1 s |
 | 14 days, 28 shifts, 12 workers | not attempted | 29 states, 0.4 s |
 
-These rosters needed no backtracking; harder ones can take exponentially longer. Three things still scale badly:
+These rosters needed no backtracking; harder ones can take exponentially longer.
 
-- **Impossible rosters**, unless you use clingo (below). Proving there is no plan needs the full search. With too few senior shifts available, 4 days and 4 workers took 2,847 states and 6 s, and 5 workers hit the 10,000-state limit.
-- **Other domains**, such as fulfilment, which don't only fill empty fields.
+In other domains, the planner works out which actions cannot affect each other, including through invariants, and skips orderings that only differ in those ([SPEC.md §9.1.3](SPEC.md#913-independent-actions)). In fulfilment, packing one order never affects another:
+
+| Fulfilment | Every order | Independent orderings skipped |
+|---|---:|---:|
+| 5 orders | 6,309 states, 5 s | 1,041 states, 0.8 s |
+| 6 orders | 47,494 states, 41 s | 4,046 states, 4 s |
+| 7 orders | over 60 s | 14,220 states, 18 s |
+| 5 orders, impossible | 3,865 states, 3 s | 809 states, 0.6 s |
+
+Both shortcuts still find a shortest plan whenever there is one. The default limit is 10,000 states, so 7 orders need `--max-states 20000`. These things still scale badly:
+
+- **Impossible rosters**, unless you use clingo (below). Shifts depend on each other through the staffing rules, so few orderings can be skipped. With too few senior shifts available, 4 days and 4 workers took 2,847 states and 6 s, and 5 workers hit the 10,000-state limit.
+- **Actions that compete for the same thing**, such as reservations from the same stock. Every combination still has to be considered.
 - **`analyse`**, which always explores the whole state graph.
 
 ### Using clingo
@@ -195,7 +206,7 @@ The expression interpreter uses a restricted Python AST for parsing and manually
 2. Validate entity schemas, references and invariants.
 3. Bind capabilities to existing entity instances.
 4. Simulate their preconditions and effects; reject illegal successors.
-5. Search the legal state graph until the objective holds: breadth-first, or a reduced depth-first search where every plan has the same length.
+5. Search the legal state graph until the objective holds: breadth-first, skipping redundant orderings, or depth-first where every plan has the same length.
 6. Revalidate and commit each selected transition using a revision check.
 7. Atomically persist state and the corresponding event in SQLite.
 8. Evaluate the persisted state. On restart or revision conflict, plan again from current state.
@@ -220,4 +231,4 @@ This is a small-state research prototype, not a production workflow engine.
 - No LLM integration; the eventual role of an LLM would be proposing objectives/plans or translating user intent, not executing unchecked transitions.
 - No general simulation of concurrent, irreversible or nondeterministic effects. A production capability contract would separate predicted effects from observed effects and introduce explicit compensation and idempotency.
 
-Useful next steps are faster search for domains like fulfilment, where independent orders are interleaved in every possible way, and then externally executable capabilities, preserving the contract/verification boundary throughout.
+The next useful step is externally executable capabilities, preserving the contract/verification boundary throughout.

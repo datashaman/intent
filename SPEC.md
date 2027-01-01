@@ -1,4 +1,4 @@
-# Intent language specification — v0.1 (draft)
+# Intent language specification — v0.2 (draft)
 
 This document defines the Intent language and the runtime semantics of the reference interpreter (`intent_runtime`). Where this document and the implementation disagree, that is a bug in one of them. [§10](#10-limitations-and-out-of-scope) lists deliberate limitations.
 
@@ -391,12 +391,14 @@ An action is **legal** in `S` if these steps complete without raising.
 `plan(S, objective, max_states)` returns the shortest sequence of legal actions from `S` to a state where the objective is `true`.
 
 - `S` is validated first.
-- Search is **breadth-first**, except in fill domains ([§9.1.1](#911-fill-domains)). States are deduplicated by canonical JSON (sorted keys, no insignificant whitespace).
+- Search is **breadth-first**, except in fill domains ([§9.1.1](#911-fill-domains)), and skips redundant orderings of independent actions ([§9.1.3](#913-independent-actions)). With `reduce=False` it is always breadth-first over every legal action: the **full search**. States are deduplicated by canonical JSON (sorted keys, no insignificant whitespace).
 - From each state, candidate actions are enumerated in capability **declaration order**, then over the Cartesian product of **sorted** record IDs for the parameters in declaration order. Candidates that raise `Rejected` are skipped.
 - A `DomainError` that is not a `Rejected` **aborts** planning. For a parsed specification and a valid start state this cannot happen ([§7.3](#73-type-errors)).
 - The objective is tested when a state is taken off the queue (or stack). If `S` already satisfies it, the plan is empty.
 - Plans are optimal in **number of actions** only. Among equally short plans, the one found first is returned. Enumeration order is fixed, so planning is deterministic.
-- `max_states` (default 10 000) bounds the number of states examined by each search. Reaching it raises `SearchLimit`, which does **not** mean no plan exists. Exhausting the full search raises `NoPlan`, which means no plan exists.
+- `max_states` (default 10 000) bounds the number of states examined by each search. Reaching it raises `SearchLimit`, which does **not** mean no plan exists. Exhausting the breadth-first search raises `NoPlan`, which means no plan exists.
+- The result's `method` says how the plan was found: `fill-order`, `clingo`, `independence` or `full`.
+- The shortcuts below never change whether a plan exists or how long it is. They can change which of several equally short plans is returned, and how many states are examined before `max_states` applies.
 
 #### 9.1.1 Fill domains
 
@@ -408,11 +410,9 @@ Some objectives only ask for empty fields to be filled. For these the planner us
 
 Each goal field then goes from null to a value exactly once, so every plan from a given state has the same length: the number of goal fields still null. Any plan is therefore a shortest plan.
 
-The reduced search is **depth-first**. At each state it considers only the actions that fill the first null goal field, ordered by entity, field and record ID. Every step is still a full transition check ([§8](#8-transitions)).
+This search is **depth-first**. At each state it considers only the actions that fill the first null goal field, ordered by entity, field and record ID. Every step is still a full transition check ([§8](#8-transitions)).
 
-Preconditions and invariants can make fills depend on each other, so the fixed order may miss a plan. If the reduced search finds none, the full breadth-first search runs, and only that search can raise `NoPlan`. The reduced search never examines more states than the full search would, so reaching `max_states` in it raises `SearchLimit` directly.
-
-`reduce=False` disables this reduced search. It can change which of several equally short plans is returned, but not whether one is found or how long it is, unless the full search would have hit `max_states`.
+Preconditions and invariants can make fills depend on each other, so the fixed order may miss a plan. If this search finds none, the breadth-first search of [§9.1.3](#913-independent-actions) runs, and only that search can raise `NoPlan`. Reaching `max_states` raises `SearchLimit` directly: this search never examines more states than the full search would.
 
 #### 9.1.2 Optional solver
 
@@ -426,6 +426,20 @@ clingo is asked for any **finished state**: one where every goal field is filled
 - clingo's integers are 32-bit. If a value computed by an invariant, precondition or effect might not fit, or if the value of a fill depends on another fill, the built-in planner runs instead.
 
 A plan is therefore always checked by this runtime. `NoPlan` is not: it relies on clingo and on the translation being correct. The plan returned can differ from the built-in planner's, but has the same length.
+
+#### 9.1.3 Independent actions
+
+Two actions **interfere** if one writes a field the other reads or writes. What an action reads includes its preconditions, its effect expressions, and everything read by each invariant that its writes could break. Invariants are split into parts, one per record for an outer `forall` and one per operand for `and`, so a rule about one order does not tie it to other orders. Actions that do not interfere can be swapped without changing whether either is legal, or the result.
+
+In each state, the breadth-first search tries only the legal actions in a **strong stubborn set** `T`, which is closed under these rules:
+
+1. `T` contains every action that writes a field read by some part of the objective that is currently false.
+2. For each action in `T` that is legal, `T` contains every action that interferes with it.
+3. For each action in `T` that is not legal, `T` contains every action that writes a field read by the reason: the first precondition that fails or, if none does, whatever determines whether the resulting state is legal.
+
+If a plan exists from a state, some shortest plan starts with an action in `T`. Take a shortest plan, and the first action in it that belongs to `T`; rule 1 guarantees there is one. Rule 3 means it is already legal, since otherwise an earlier action would be in `T`. Rule 2 means it does not interfere with the actions before it, so it can be moved to the front. The search therefore still finds a shortest plan, and still exhausts the graph only if there is none.
+
+One such set is computed for each false part of the objective, in order, and the first with the fewest legal actions is used. The search stops looking once a set has at most one.
 
 ### 9.2 Journal
 
@@ -473,7 +487,7 @@ Classification, checked in this order:
 | `free` | no dead ends, at least one decision point | several orders work and none fails: a dependency graph would do |
 | `forced` | no dead ends, no decision points | exactly one legal action at each step: the objective is a script |
 
-The result also contains the number of explored and live states, the number of decision points, every dead-end action, and the shortest plan, which is identical to `plan(S, objective, reduce=False)`. Analysis never uses the reduced search of [§9.1.1](#911-fill-domains). For a `forced` objective, that plan is the script.
+The result also contains the number of explored and live states, the number of decision points, every dead-end action, and the shortest plan, which is identical to `plan(S, objective, reduce=False)`. Analysis always uses the full graph, never the shortcuts of §9.1.1–§9.1.3. For a `forced` objective, that plan is the script.
 
 Classification depends on the start state as well as the specification. The same domain can be `forced` from one state and `free` from another, for example when a second article is approved.
 
@@ -491,7 +505,7 @@ All errors derive from `DomainError` (itself a `ValueError`):
 
 ## 10. Limitations and out of scope
 
-Deliberate limitations of v0.1:
+Deliberate limitations of v0.2:
 
 1. **Null guards are syntactic.** Only direct `alias.field == null` / `!= null` comparisons count as guards ([§5.4](#54-null-guards)). A guard expressed any other way, such as `t.priority >= 0` or an `exists(…)`, does not make a field non-null, and guard knowledge does not flow out of a quantifier into the expression around it.
 2. **Enum constants share one namespace for lookup.** A bare name resolves to a constant if *any* enum declares it; static typing then checks it against the field it is compared with or assigned to.
@@ -499,7 +513,7 @@ Deliberate limitations of v0.1:
 4. **No trailing comments.** `#` starts a comment only at the beginning of a line.
 5. **Expressions fit on one line.** Only block quantifiers ([§3.6](#36-predicate-blocks)) span lines.
 
-Out of scope for v0.1 (see the README's "What this does not validate"): entity creation and deletion, external side effects, authorization, timers, human tasks, and action costs or priorities.
+Out of scope for v0.2 (see the README's "What this does not validate"): entity creation and deletion, external side effects, authorization, timers, human tasks, and action costs or priorities.
 
 ## 11. Conformance
 
@@ -520,6 +534,7 @@ Out of scope for v0.1 (see the README's "What this does not validate"): entity c
 | §9.1 | `test_planner_avoids_greedy_dead_end`, `test_legal_but_bad_decision_is_unsatisfiable`, `test_search_limit_is_not_impossibility` |
 | §9.1.1 | `ReducedSearchTests` |
 | §9.1.2 | `SolverTests`, `SolverFallbackTests` |
+| §9.1.3 | `IndependenceTests` |
 | §9.2 | `test_stale_revision_and_failed_transition_have_no_events`, `test_changed_spec_cannot_reuse_old_database` |
 | §9.3 | `test_journal_restart_resumes_and_idempotent_objective` |
 | §9.4 | `AnalysisTests` (one test per classification, plus `test_every_reported_dead_end_is_real`) |
