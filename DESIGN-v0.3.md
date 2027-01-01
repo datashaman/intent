@@ -1,6 +1,6 @@
 # Design: capabilities that do real work (v0.3)
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. Stage 1 is built, as a Python API; [SPEC §9.4](SPEC.md#94-real-steps) describes it exactly.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. Stages 1 and 2 are built; [SPEC §9.4](SPEC.md#94-real-steps) describes them exactly.
 
 ## 1. The problem
 
@@ -82,7 +82,7 @@ Treating "unknown" as "failed" is the usual mistake: a payment request that time
 
 In this order:
 
-1. **Ask the real system**, if the handler has a `check` command. It answers done, not done, or still unknown.
+1. **Ask the real system**, if the handler has a `check` command. It prints `done` or `not-done`; anything else means still unknown. (Its exit code is not the answer, because a script that merely breaks also exits with 1.)
 2. **Repeat the step**, only if the handler says `idempotent = true`. The same `key` is sent, so the other system can recognise the repeat. If the repeat fails, the outcome is still unknown, even if the repeat itself was "not done": being unable to connect now says nothing about the first try.
 3. **Ask a person.** The run stops and names the attempt. Someone finds out what happened and runs `intent resolve 42 done` or `intent resolve 42 not-done`.
 

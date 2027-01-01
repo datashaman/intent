@@ -4,11 +4,16 @@ import argparse
 import json
 import sqlite3
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 from . import __version__
+from .commands import load_handlers
+from .effects import Unsettled, resolve, run_with_handlers
 from .language import DomainError, parse
-from .runtime import SOLVERS, Journal, achieved, analyse, evaluations, plan, run, validate_state
+from .runtime import SOLVERS, Journal, Outcome, achieved, analyse, evaluations, plan, run, validate_state
+
+NEEDS_A_PERSON = 3  # exit code when a real step may or may not have happened (1: any other error, 2: usage)
 
 
 def seed_for(spec: Path) -> Path:
@@ -67,6 +72,13 @@ def main() -> int:
             help="clingo: use it where every step fills an empty field, the built-in planner elsewhere",
         )
         cmd.add_argument("--time-limit", type=float, default=60, metavar="S", help="seconds for clingo (default 60)")
+        if name == "run":
+            cmd.add_argument(
+                "--handlers",
+                type=Path,
+                metavar="FILE",
+                help="do each step for real, with the commands in this TOML file",
+            )
     analyse_cmd = sub.add_parser(
         "analyse",
         aliases=["analyze"],
@@ -76,6 +88,10 @@ def main() -> int:
     analyse_cmd.add_argument("--show", type=int, default=10, metavar="N", help="dead ends to list (default 10)")
     sub.add_parser("status")
     sub.add_parser("events")
+    sub.add_parser("attempts", help="list real steps, including one whose outcome is not known yet")
+    resolve_cmd = sub.add_parser("resolve", help="say what happened to a real step whose outcome is not known")
+    resolve_cmd.add_argument("attempt", type=int, metavar="ID", help="its ID in `intent attempts`")
+    resolve_cmd.add_argument("outcome", choices=[Outcome.DONE.value, Outcome.NOT_DONE.value])
     check_cmd = sub.add_parser("check", help="parse and type-check specs (and their seeds) without a database")
     check_cmd.add_argument("specs", nargs="*", type=Path, metavar="SPEC", help="specs to check (default: --spec)")
     args = parser.parse_args()
@@ -101,9 +117,11 @@ def main() -> int:
                     "plan": [str(a) for a in proposed.actions],
                 }
             elif args.command == "run":
-                committed = run(
-                    journal, args.objective, args.max_states, solver=args.solver, time_limit=args.time_limit
-                )
+                options = {"max_states": args.max_states, "solver": args.solver, "time_limit": args.time_limit}
+                if args.handlers:
+                    committed = run_with_handlers(journal, args.objective, load_handlers(args.handlers), **options)
+                else:
+                    committed = run(journal, args.objective, **options)
                 revision, state = journal.snapshot()
                 output = {
                     "revision": revision,
@@ -136,9 +154,21 @@ def main() -> int:
                     "objectives": {name: achieved(domain, state, name) for name in domain.objectives},
                     "evaluations": evaluations(domain, state),
                 }
+            elif args.command == "attempts":
+                output = [asdict(attempt) | {"action": str(attempt.action)} for attempt in journal.attempts()]
+            elif args.command == "resolve":
+                resolve(journal, args.attempt, Outcome(args.outcome))
+                output = {"attempt": args.attempt, "outcome": args.outcome, "revision": journal.snapshot()[0]}
             else:
                 output = journal.events()
             print(json.dumps(output, indent=2))
+    except Unsettled as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        print(f"To resolve it: intent resolve {exc.attempt.id} done (or not-done)", file=sys.stderr)
+        return NEEDS_A_PERSON
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        return 130
     except (DomainError, OSError, ValueError, sqlite3.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

@@ -1,0 +1,259 @@
+import json
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import time
+import unittest
+from unittest import mock
+
+from intent_runtime import commands, effects
+from intent_runtime.commands import load_handlers
+from intent_runtime.effects import Busy, StepFailed, Unsettled, run_with_handlers
+from intent_runtime.language import DomainError
+from intent_runtime.runtime import Outcome
+
+from .test_effects import EffectsTestCase
+from .test_runtime import ROOT
+
+
+class CommandsTestCase(EffectsTestCase):
+    """Each test writes small handler scripts next to a handlers file, as a user would."""
+
+    def setUp(self):
+        super().setUp()
+        self.file = self.directory / "handlers.toml"
+        self.script("work", "record()")
+
+    def script(self, name, body):
+        """A Python script that gets ``step`` from standard input and can ``record()`` it in the ledger."""
+        path = self.directory / name
+        path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, signal, subprocess, sys, time\n"
+            "step = json.load(sys.stdin)\n"
+            "action = f\"{step['capability']}({', '.join(f'{k}={v}' for k, v in step['bindings'].items())})\"\n"
+            "def record():\n"
+            "    with open('ledger', 'a') as file:\n"
+            "        file.write(json.dumps([os.environ['INTENT_KEY'], action]) + '\\n')\n"
+            "def recorded():\n"
+            "    return os.path.exists('ledger') and step['key'] in open('ledger').read()\n" + textwrap.dedent(body)
+        )
+        path.chmod(0o755)
+
+    def load(self, reserve, others='command = ["./work"]'):
+        self.file.write_text(f"[reserve]\n{reserve}\n[pack]\n{others}\n[ship]\n{others}\n")
+        return load_handlers(self.file)
+
+    def run_reserve(self, settings, error=None):
+        """Run the reserve step alone on a new database; returns the journal and its last attempt."""
+        self.db = self.directory / f"{time.monotonic_ns()}.db"
+        self.ledger.unlink(missing_ok=True)
+        journal, handlers = self.open(), self.load(settings)
+        if error is None:
+            run_with_handlers(journal, "reserve_orders", handlers)
+        else:
+            with self.assertRaises(error):
+                run_with_handlers(journal, "reserve_orders", handlers)
+        return journal, journal.attempts()[-1]
+
+
+class CommandTests(CommandsTestCase):
+    def test_commands_get_the_step_and_run_next_to_their_file(self):
+        self.script(
+            "save", "json.dump(step | {'env': os.environ['INTENT_KEY'], 'args': sys.argv[1:]}, open('seen', 'w'))"
+        )
+        journal, attempt = self.run_reserve('command = ["./save", "$HOME; exit 1"]')
+        seen = json.loads((self.directory / "seen").read_text())
+        self.assertEqual((seen["key"], seen["env"], seen["capability"]), (attempt.key, attempt.key, "reserve"))
+        self.assertEqual(seen["args"], ["$HOME; exit 1"])  # no shell
+        self.assertEqual(seen["bindings"], dict(attempt.action.bindings))
+        self.assertEqual(seen["records"]["order"]["id"], seen["bindings"]["order"])
+        self.assertEqual(seen["changes"], journal.events()[-1]["changes"])
+        self.assertEqual(attempt.command, ("./save", "$HOME; exit 1"))
+
+    def test_what_each_ending_means(self):
+        self.script("fail", "print('out of stock'); sys.exit(4)")
+        self.script("die", "os.kill(os.getpid(), signal.SIGKILL)")
+        self.script("sleep", "print('waiting', flush=True); time.sleep(60)")
+        not_done, unknown = (StepFailed, Outcome.NOT_DONE), (Unsettled, None)
+        for settings, (error, outcome), reason in (
+            ('command = ["./fail"]', unknown, "exit code 4: out of stock"),
+            ('command = ["./fail"]\nfailure = "not-done"', not_done, "exit code 4: out of stock"),
+            ('command = ["./die"]\nfailure = "not-done"', unknown, "killed by signal 9"),
+            (
+                'command = ["./sleep"]\nfailure = "not-done"\ntimeout = 0.3',
+                unknown,
+                "timed out after 0.3 seconds: waiting",
+            ),
+            ('command = ["./missing"]', not_done, "could not start ./missing: No such file or directory"),
+        ):
+            with self.subTest(settings):
+                journal, attempt = self.run_reserve(settings, error)
+                self.assertEqual((attempt.outcome, attempt.error), (outcome, reason))
+                self.assertEqual(journal.events(), [])
+
+    def test_a_timeout_also_stops_the_children(self):
+        # Both ignore the polite request. If either survived, it would hold the lock and the run would be Busy.
+        self.script(
+            "stubborn",
+            """
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            lock = int(os.environ["INTENT_LOCK_FD"])
+            subprocess.Popen(["sleep", "5"], pass_fds=[lock])
+            time.sleep(5)
+            open("survived", "w").close()
+            """,
+        )
+        with mock.patch.object(commands, "GRACE", 0.2):
+            _, attempt = self.run_reserve('command = ["./stubborn"]\ntimeout = 0.5', Unsettled)
+        self.assertIn("timed out", attempt.error)
+        self.assertFalse((self.directory / "survived").exists())
+
+    def test_a_failure_is_not_believed_while_a_child_is_still_running(self):
+        self.script(
+            "background",
+            """
+            lock = int(os.environ["INTENT_LOCK_FD"])
+            child = subprocess.Popen(["sleep", "60"], pass_fds=[lock])
+            open("child", "w").write(str(child.pid))
+            sys.exit(1)
+            """,
+        )
+        try:
+            with mock.patch.object(effects, "LET_GO", 0.1):
+                journal, attempt = self.run_reserve('command = ["./background"]\nfailure = "not-done"', Busy)
+            self.assertEqual((attempt.outcome, attempt.error), (None, "exit code 1"))
+        finally:
+            os.kill(int((self.directory / "child").read_text()), signal.SIGKILL)
+
+    def test_commands_that_ignore_input_or_print_a_lot(self):
+        (self.directory / "quiet").write_text("#!/bin/sh\nexec <&-\nexit 0\n")
+        (self.directory / "quiet").chmod(0o755)
+        self.run_reserve('command = ["./quiet"]')
+        self.script("loud", "print('x' * 1_000_000); print('the reason'); sys.exit(1)")
+        _, attempt = self.run_reserve('command = ["./loud"]', Unsettled)
+        self.assertLessEqual(len(attempt.error), 4096)
+        self.assertTrue(attempt.error.startswith("exit code 1: x") and attempt.error.endswith("the reason"))
+
+    def test_check_has_to_say_so_in_words(self):
+        self.script("lost", "record(); sys.exit(1)")
+        self.script("never", "sys.exit(1)")
+        self.script("look", "print('done' if recorded() else 'not-done')")
+        journal, attempt = self.run_reserve('command = ["./lost"]\ncheck = ["./look"]')
+        self.assertEqual((attempt.outcome, attempt.settled_by), (Outcome.DONE, "check"))
+        self.assertEqual([action for _, action in self.world()], self.recorded(journal))
+        _, attempt = self.run_reserve('command = ["./never"]\ncheck = ["./look"]', StepFailed)
+        self.assertEqual((attempt.outcome, attempt.settled_by), (Outcome.NOT_DONE, "check"))
+        for body in (
+            "",
+            "print('unknown')",
+            "print('not done, I think')",
+            "print('not-done'); sys.exit(1)",
+            "sys.exit(1)",
+        ):
+            with self.subTest(body):
+                self.script("look", body)
+                self.run_reserve('command = ["./lost"]\ncheck = ["./look"]', Unsettled)
+
+    def test_retries_wait_and_use_a_new_key_each_time(self):
+        self.script("third", "record(); sys.exit(0 if open('ledger').read().count('\\n') >= 3 else 1)")
+        settings = 'command = ["./third"]\nfailure = "not-done"\nretries = '
+        clock = mock.Mock(monotonic=time.monotonic)  # only replaces the clock that effects.py uses
+        with mock.patch.object(effects, "time", clock):
+            journal, _ = self.run_reserve(settings + "2")
+        self.assertEqual([call.args for call in clock.sleep.call_args_list], [(1,), (2,)])
+        outcomes = [a.outcome for a in journal.attempts()]
+        self.assertEqual(outcomes, [Outcome.NOT_DONE, Outcome.NOT_DONE, Outcome.DONE, Outcome.DONE])
+        self.assertEqual([key for key, _ in self.world()], [a.key for a in journal.attempts()])
+        self.assertEqual(len(dict(self.world())), 4)
+        with mock.patch.object(effects, "time", clock):
+            journal, _ = self.run_reserve(settings + "1", StepFailed)
+        self.assertEqual(len(journal.attempts()), 2)
+
+    def test_an_unclear_step_is_never_retried(self):
+        self.script("lost", "record(); sys.exit(1)")
+        self.run_reserve('command = ["./lost"]\nretries = 5', Unsettled)
+        self.assertEqual(len(self.world()), 1)
+
+
+class HandlersFileTests(CommandsTestCase):
+    def test_mistakes_are_reported(self):
+        command = 'command = ["./work"]\n'
+        for settings, message in (
+            ("", "needs a command"),
+            ("command = './work --fast'", "command must be a list of strings"),
+            ("command = []", "command must be a list of strings"),
+            ("command = ['']", "command must be a list of strings"),
+            ("command = ['./work', 3]", "command must be a list of strings"),
+            (command + "check = 'x'", "check must be a list of strings"),
+            (command + "idempotnt = true", "unknown settings: idempotnt"),
+            (command + "idempotent = 'yes'", "idempotent must be true or false"),
+            (command + "failure = 'done'", "failure must be"),
+            (command + "failure = []", "failure must be"),
+            (command + "timeout = 0", "timeout must be"),
+            (command + "timeout = inf", "timeout must be"),
+            (command + "timeout = nan", "timeout must be"),
+            (command + "timeout = true", "timeout must be"),
+            (command + "retries = -1", "retries must be"),
+            (command + "retries = true", "retries must be"),
+            (command + "record_only = true", "record_only must be true, with no other settings"),
+            ("record_only = false", "record_only must be true"),
+            ("command = ", "handlers.toml: "),
+        ):
+            with self.subTest(settings), self.assertRaisesRegex(DomainError, message):
+                self.load(settings)
+        self.file.write_text("reserve = 3")
+        with self.assertRaisesRegex(DomainError, "reserve: expected a table"):
+            load_handlers(self.file)
+
+
+class CommandLineTests(CommandsTestCase):
+    def arguments(self, *args):
+        return [sys.executable, "-m", "intent_runtime", "--db", str(self.db), *args]
+
+    def intent(self, *args, code=0):
+        done = subprocess.run(self.arguments(*args), cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, code, done.stderr)
+        return json.loads(done.stdout) if code == 0 else done.stderr
+
+    def test_run_stop_resolve_and_carry_on(self):
+        self.script("lost", "record(); print('no reply'); sys.exit(1)")
+        self.load('command = ["./work"]', others='command = ["./lost"]')
+        handlers = ("--handlers", str(self.file))
+        self.assertEqual(self.intent("attempts"), [])
+        self.assertEqual(len(self.intent("run", "reserve_orders", *handlers)["executed"]), 2)
+        self.assertIn("run it with its handlers", self.intent("run", "fulfil_orders", code=1))
+
+        stopped = self.intent("run", "fulfil_orders", *handlers, code=3)
+        self.assertIn("no reply", stopped)
+        self.assertIn("intent resolve 3 done (or not-done)", stopped)
+        attempt = self.intent("attempts")[-1]
+        self.assertEqual((attempt["id"], attempt["outcome"], attempt["command"]), (3, None, ["./lost"]))
+        self.assertEqual(attempt["action"], self.world()[-1][1])
+
+        self.assertIn("is not open", self.intent("resolve", "2", "done", code=1))
+        self.assertEqual(self.intent("resolve", "3", "done")["revision"], 3)
+        self.load('command = ["./work"]')
+        result = self.intent("run", "fulfil_orders", *handlers)
+        self.assertEqual((result["achieved"], result["revision"], len(result["executed"])), (True, 6, 3))
+        self.assertEqual([action for _, action in self.world()], [a["action"] for a in self.intent("attempts")])
+
+    def test_ctrl_c_stops_the_command_and_leaves_the_step_open(self):
+        self.script("slow", "open('started', 'w').close(); time.sleep(60); record()")
+        self.load('command = ["./slow"]')
+        with subprocess.Popen(
+            self.arguments("run", "reserve_orders", "--handlers", str(self.file)), cwd=ROOT, stderr=subprocess.PIPE
+        ) as process:
+            deadline = time.monotonic() + 20
+            while not (self.directory / "started").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            process.send_signal(signal.SIGINT)
+            self.assertEqual((process.wait(20), process.stderr.read()), (130, b"Interrupted\n"))
+        self.intent("resolve", "1", "not-done")  # would be refused if the command were still running
+        self.assertEqual(self.world(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

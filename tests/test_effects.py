@@ -162,7 +162,7 @@ class OutcomeTests(EffectsTestCase):
             with self.subTest(outcome):
                 self.db = self.directory / f"{outcome}.db"
                 journal, attempt = self.stops_with(Unsettled, crash)
-                with self.assertRaisesRegex(DomainError, "done or not done"):
+                with self.assertRaisesRegex(DomainError, "done or not-done"):
                     resolve(journal, attempt.id, UNKNOWN)
                 with self.assertRaisesRegex(DomainError, "is not open"):
                     resolve(journal, attempt.id + 1, outcome)

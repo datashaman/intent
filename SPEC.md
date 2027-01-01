@@ -467,7 +467,7 @@ Running an objective that already holds commits nothing. A run interrupted part-
 
 ### 9.4 Real steps
 
-*New since v0.2.0, and only available from Python (`intent_runtime.effects`).* `run_with_handlers(journal, objective, handlers)` runs an objective as in [§9.3](#93-running-an-objective), but performs each action for real. The action's effects ([§8](#8-transitions)) are then a prediction, recorded once the step is done.
+*New since v0.2.0.* From Python (`intent_runtime.effects`), `run_with_handlers(journal, objective, handlers)` runs an objective as in [§9.3](#93-running-an-objective), but performs each action for real. The action's effects ([§8](#8-transitions)) are then a prediction, recorded once the step is done. On the command line, `intent run OBJECTIVE --handlers FILE` does the same with commands ([§9.4.1](#941-handlers-file)).
 
 Every capability MUST have a `Handler` or be marked `RECORD_ONLY`, which commits the action as in §9.2 and does nothing else. This is checked before anything runs.
 
@@ -480,16 +480,20 @@ Every capability MUST have a `Handler` or be marked `RECORD_ONLY`, which commits
 | The handler | Outcome |
 |---|---|
 | returns `None` | done |
-| raises `NotDone` | not done: the state is unchanged and the run raises `StepFailed` |
-| raises anything else, returns anything else, or never returns because the runtime died | unknown: the attempt stays open |
+| raises `NotDone` | not done: the state is unchanged |
+| raises `Unclear` or anything else, returns anything else, or never returns because the runtime died | unknown: the attempt stays open |
 
-**Settling an unknown outcome.** This happens as soon as the outcome is unknown, or at the start of the next `run_with_handlers` if the last one died. If a process started by the handler is still running, nothing can be concluded yet: the run raises `Busy` and the attempt stays open. Otherwise:
+If a process started by the handler is still running after anything but done, nothing can be concluded yet, not even from `NotDone`: the run raises `Busy` and the attempt stays open.
+
+**Settling an unknown outcome.** This happens as soon as the outcome is unknown, or at the start of the next `run_with_handlers` if the last one died:
 
 1. If the handler has a `check`, call it. Only the answers done and not done settle the attempt.
 2. Otherwise, if the handler is `idempotent`, perform it once more with the same key. Done settles the attempt. Any other result, **including `NotDone`**, does not, because it says nothing about the earlier try; `check` is then asked once more.
 3. Otherwise raise `Unsettled`. The attempt stays open until `resolve(journal, attempt_id, outcome)` closes it, once a person has found out what happened.
 
 A step that is not `idempotent` is therefore never performed again unless it is known not to have happened. An attempt that was not done is never reopened; trying the action again is a new attempt with a new key.
+
+**After a step that was not done**, it is tried again up to `retries` times (default 0), after 1 second, then 2, then 4, and so on. Then the run raises `StepFailed`. An unknown step is never retried this way.
 
 **One step at a time.**
 
@@ -498,6 +502,37 @@ A step that is not `idempotent` is therefore never performed again unless it is 
 - Once a database has been run with handlers, `commit` and `run` without them refuse to record actions, since that would mark work as done that was not. Version 0.2.0 does not know this rule.
 
 Real steps need a database file, and Linux or macOS. The lock only works on one machine, and cannot see work that continues in a remote system or in a process that was not given the lock.
+
+#### 9.4.1 Handlers file
+
+A TOML file with one table per capability, each either `record_only = true` or:
+
+| Setting | Meaning |
+|---|---|
+| `command` | Required. The program and its arguments, as a list of strings. No shell is involved |
+| `timeout` | Seconds before the command is stopped; default 60. Also applies to `check` |
+| `failure` | What a non-zero exit code means: `"unknown"` (default) or `"not-done"` |
+| `check` | A command that finds out whether the step happened |
+| `idempotent` | `true` if the command may be repeated with the same key; default `false` |
+| `retries` | Extra tries after a step that was not done; default 0 |
+
+Anything else in the file is an error. It is only used when named with `--handlers`, and can run any command, so it needs the same trust as a program.
+
+Commands run in the directory of the handlers file. They get a JSON object on standard input with `key`, `capability`, `bindings`, `records` and `changes`, and the key again in the environment variable `INTENT_KEY`.
+
+| The command | Outcome |
+|---|---|
+| exits with code 0 | done |
+| exits with another code | as `failure` says |
+| could not be started | not done |
+| is ended by a signal, or stopped because it took too long | unknown |
+
+- A command that takes too long is asked to stop (`SIGTERM`), then killed 5 seconds later, together with the processes it started. Interrupting Intent with Ctrl-C does the same, and leaves the attempt open.
+- `check` MUST print `done` or `not-done` and exit with code 0. Anything else settles nothing. An exit code alone is not enough, because a script that merely breaks also exits with a code such as 1.
+- What the command prints is not shown. After anything but done, the last part of it (up to 4,096 characters, with the reason) is kept in the attempt. It can contain secrets.
+- The command inherits the lock, so a program it leaves running keeps the database `Busy`. To leave one running on purpose, close the file descriptor in `INTENT_LOCK_FD` for it.
+
+`intent attempts` lists all attempts; the `outcome` of an open one is `null`. `intent resolve ID done` or `intent resolve ID not-done` settles an open one. A run that stops with `Unsettled` exits with code 3, and with 1 for any other error.
 
 ### 9.5 Analysis
 
@@ -554,7 +589,7 @@ Out of scope for v0.2 (see the README's "What this does not validate"): entity c
 
 ## 11. Conformance
 
-`tests/test_runtime.py` and `tests/test_effects.py` are the executable conformance suite for the behaviour above. Notable cases:
+`tests/test_runtime.py`, `tests/test_effects.py` and `tests/test_commands.py` are the executable conformance suite for the behaviour above. Notable cases:
 
 | Section | Test |
 |---|---|
@@ -575,4 +610,5 @@ Out of scope for v0.2 (see the README's "What this does not validate"): entity c
 | §9.2 | `test_stale_revision_and_failed_transition_have_no_events`, `test_changed_spec_cannot_reuse_old_database` |
 | §9.3 | `test_journal_restart_resumes_and_idempotent_objective` |
 | §9.4 | `tests/test_effects.py`; `CrashTests` kills the process before every database statement and around every real step |
+| §9.4.1 | `tests/test_commands.py` |
 | §9.5 | `AnalysisTests` (one test per classification, plus `test_every_reported_dead_end_is_real`) |

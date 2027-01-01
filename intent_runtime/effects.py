@@ -8,6 +8,7 @@ or may not have happened, and nothing else runs until that is settled. DESIGN-v0
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -18,6 +19,10 @@ from .runtime import Action, Attempt, Journal, Outcome, run, transition
 
 class NotDone(Exception):
     """Raise this from a handler when the step definitely did not happen."""
+
+
+class Unclear(Exception):
+    """Raise this from a handler when the step may or may not have happened. Any other exception means the same."""
 
 
 class StepFailed(DomainError):
@@ -34,8 +39,8 @@ class Unsettled(DomainError):
     def __init__(self, attempt: Attempt):
         reason = attempt.error or "the run stopped before its outcome was recorded"
         super().__init__(
-            f"Attempt {attempt.id}, {attempt.action}, may or may not have happened: {reason}. "
-            "Find out which, then resolve it as done or not done"
+            f"Attempt {attempt.id}, {attempt.action}, may or may not have happened. "
+            f"Find out which, then resolve it as done or not-done. What is known: {reason}"
         )
         self.attempt = attempt
 
@@ -66,14 +71,23 @@ class Handler:
 
     ``idempotent`` allows an unknown step to be performed again with the same key. Only set it if the other
     system ignores a repeated key.
+
+    ``retries`` is how many more times to try a step that was certainly not done, waiting a little longer each
+    time. Each of those is a new attempt with a new key.
+
+    ``command`` is only recorded with each attempt, to show later what was run.
     """
 
     perform: Callable[[Step], None] | None
     check: Callable[[Step], Outcome] | None = None
     idempotent: bool = False
+    retries: int = 0
+    command: tuple[str, ...] | None = None
 
 
 RECORD_ONLY = Handler(None)  # for capabilities with nothing real to do
+RETRY_DELAY = 1.0  # seconds before the first retry; doubled for each one after it
+LET_GO = 1.0  # seconds to wait for processes that were just killed to disappear
 
 
 def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, Handler], **options) -> list[Action]:
@@ -90,16 +104,23 @@ def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, H
             handler = handlers[action.capability]
             if handler.perform is None:
                 return journal.commit(action, revision, record_only=True)
-            attempt = journal.start(action, revision)
-            outcome, error = perform(handler, describe(journal, attempt, lock))
-            if outcome is Outcome.UNKNOWN:
-                journal.unclear(attempt, error)
-                outcome = find_out(journal, attempt, handler, lock)
-            else:
-                journal.settle(attempt, outcome, "handler", error)
-            if outcome is Outcome.NOT_DONE:
-                raise StepFailed(attempt, error)
-            return revision + 1
+            retries = 0
+            while True:
+                attempt = journal.start(action, revision, handler.command)
+                outcome, error = perform(handler, describe(journal, attempt, lock))
+                if outcome is not Outcome.DONE:
+                    journal.unclear(attempt, error)
+                    lock.renew()  # whatever the handler says, a process it left behind could still do the step
+                if outcome is Outcome.UNKNOWN:
+                    outcome = find_out(journal, attempt, handler, lock)
+                else:
+                    journal.settle(attempt, outcome, "handler")
+                if outcome is Outcome.DONE:
+                    return revision + 1
+                if retries >= handler.retries:
+                    raise StepFailed(attempt, error)
+                time.sleep(RETRY_DELAY * 2**retries)
+                retries += 1
 
         committed = []
         # We hold the lock, so whatever started this attempt is no longer running.
@@ -135,6 +156,8 @@ def perform(handler: Handler, step: Step) -> tuple[Outcome, str | None]:
         result = handler.perform(step)
     except NotDone as exc:
         return Outcome.NOT_DONE, str(exc)
+    except Unclear as exc:
+        return Outcome.UNKNOWN, str(exc)
     except Exception as exc:
         return Outcome.UNKNOWN, f"{type(exc).__name__}: {exc}"
     if result is not None:  # perhaps a False that was meant as a failure
@@ -153,9 +176,8 @@ def check(handler: Handler, step: Step) -> Outcome:
 
 
 def find_out(journal: Journal, attempt: Attempt, handler: Handler, lock: Lock) -> Outcome:
-    """Settle an attempt whose outcome is unknown, or raise Unsettled (or Busy) and leave it open."""
-    # A process the handler gave up on could still do the step after a check says "not done".
-    lock.renew()
+    """Settle an attempt whose outcome is unknown, or raise Unsettled (or Busy) and leave it open. Only call
+    this with a newly taken lock: a process still running could do the step after a check says "not done"."""
     outcome, settled_by = check(handler, describe(journal, attempt, lock)), "check"
     if outcome is Outcome.UNKNOWN and handler.idempotent and handler.perform is not None:
         journal.retry(attempt)
@@ -185,7 +207,15 @@ class Lock:
     def renew(self) -> None:
         """Let go and lock again, which fails if a child process still holds on to it."""
         self.__exit__()
-        self.__enter__()
+        deadline = time.monotonic() + LET_GO
+        while True:
+            try:
+                self.__enter__()
+                return
+            except Busy:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
 
     def __enter__(self) -> Lock:
         try:

@@ -467,7 +467,7 @@ class Outcome(StrEnum):
     """What became of a real step. UNKNOWN means it may or may not have happened."""
 
     DONE = "done"
-    NOT_DONE = "not done"
+    NOT_DONE = "not-done"
     UNKNOWN = "unknown"
 
 
@@ -480,6 +480,7 @@ class Attempt:
     revision: int  # the state it starts from, which cannot change while the attempt is open
     action: Action
     outcome: Outcome | None  # None while open
+    command: tuple[str, ...] | None  # what was run, if the handler is a command
     tries: int
     started_at: str
     ended_at: str | None  # when the handler last returned; None while it runs, or if the runtime died first
@@ -495,9 +496,9 @@ ERROR_LIMIT = 4096  # characters of error output kept per attempt
 ATTEMPTS_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS attempts (
         id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL,
-        capability TEXT NOT NULL, bindings TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 1,
+        capability TEXT NOT NULL, bindings TEXT NOT NULL, command TEXT, tries INTEGER NOT NULL DEFAULT 1,
         started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, ended_at TEXT,
-        outcome TEXT CHECK(outcome IN ('done', 'not done')), settled_by TEXT, error TEXT
+        outcome TEXT CHECK(outcome IN ('done', 'not-done')), settled_by TEXT, error TEXT
     )""",
     "CREATE UNIQUE INDEX IF NOT EXISTS one_open_attempt ON attempts(outcome IS NULL) WHERE outcome IS NULL",
     """CREATE TRIGGER IF NOT EXISTS open_attempt_freezes_state BEFORE UPDATE ON runtime_state
@@ -606,13 +607,19 @@ class Journal:
             for statement in ATTEMPTS_SCHEMA:
                 self.connection.execute(statement)
 
-    def start(self, action: Action, expected_revision: int) -> Attempt:
+    def start(self, action: Action, expected_revision: int, command: tuple[str, ...] | None = None) -> Attempt:
         """Record that a real step is about to start. The action must be legal."""
         with self._transaction():
             transition(self.domain, self._check_revision(expected_revision), action)
             self.connection.execute(
-                "INSERT INTO attempts(key,revision,capability,bindings) VALUES (?,?,?,?)",
-                (str(uuid.uuid4()), expected_revision, action.capability, json.dumps(dict(action.bindings))),
+                "INSERT INTO attempts(key,revision,capability,bindings,command) VALUES (?,?,?,?,?)",
+                (
+                    str(uuid.uuid4()),
+                    expected_revision,
+                    action.capability,
+                    json.dumps(dict(action.bindings)),
+                    json.dumps(command) if command else None,
+                ),
             )
         return self.open_attempt()
 
@@ -624,16 +631,15 @@ class Journal:
         """Record that the handler ended without showing whether the step happened. The attempt stays open."""
         self._update_open(attempt, "ended_at=CURRENT_TIMESTAMP, error=?", error[-ERROR_LIMIT:])
 
-    def settle(self, attempt: Attempt, outcome: Outcome, settled_by: str, error: str | None = None) -> None:
+    def settle(self, attempt: Attempt, outcome: Outcome, settled_by: str) -> None:
         """Close an attempt. If the step was done, commit its predicted state and event at the same time."""
-        require(outcome in (Outcome.DONE, Outcome.NOT_DONE), "An attempt can only be settled as done or not done")
+        require(outcome in (Outcome.DONE, Outcome.NOT_DONE), "An attempt can only be settled as done or not-done")
         with self._transaction():
             self._update_open(
                 attempt,
-                "outcome=?, settled_by=?, ended_at=COALESCE(ended_at, CURRENT_TIMESTAMP), error=COALESCE(?, error)",
+                "outcome=?, settled_by=?, ended_at=COALESCE(ended_at, CURRENT_TIMESTAMP)",
                 outcome.value,
                 settled_by,
-                error and error[-ERROR_LIMIT:],
             )
             if outcome is Outcome.DONE:
                 self._apply(attempt.action, attempt.revision)
@@ -651,7 +657,7 @@ class Journal:
         if not self.has_real_steps():
             return []
         rows = self.connection.execute(
-            "SELECT id,key,revision,capability,bindings,outcome,tries,started_at,ended_at,settled_by,error "
+            "SELECT id,key,revision,capability,bindings,outcome,command,tries,started_at,ended_at,settled_by,error "
             "FROM attempts ORDER BY id"
         )
         return [
@@ -661,9 +667,10 @@ class Journal:
                 revision,
                 Action(capability, tuple(json.loads(bindings).items())),
                 Outcome(outcome) if outcome else None,
+                tuple(json.loads(command)) if command else None,
                 *rest,
             )
-            for attempt_id, key, revision, capability, bindings, outcome, *rest in rows
+            for attempt_id, key, revision, capability, bindings, outcome, command, *rest in rows
         ]
 
     def events(self) -> list[dict[str, Any]]:
