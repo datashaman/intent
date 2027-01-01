@@ -20,6 +20,8 @@ python -m intent_runtime --db fulfilment.db events
 
 Optionally, `pip install -e .` (in a virtualenv) also installs an `intent` command that is the same as `python -m intent_runtime`. The default `--spec` and `--seed` paths are relative, so run it from the project root or pass them explicitly. Generated `*.db` files are git-ignored.
 
+CI also lints and checks formatting with [Ruff](https://docs.astral.sh/ruff/) (configured in `pyproject.toml`). To match it locally: `pip install ruff==0.17.8`, then `ruff check .` and `ruff format .`.
+
 A second run of an achieved objective performs no additional transitions. Use a new database filename to start from the seed again. Existing databases are pinned to the specification hash; changing the DSL requires a new database in this version.
 
 ## The first experiment
