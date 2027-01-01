@@ -16,6 +16,7 @@ from intent_runtime.runtime import (
     NoPlan,
     SearchLimit,
     achieved,
+    actions,
     analyse,
     evaluations,
     plan,
@@ -429,7 +430,7 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
             self.assertTrue(report["ok"])
-            self.assertEqual([c["domain"] for c in report["checked"]], ["fulfilment", "publishing"])
+            self.assertEqual([c["domain"] for c in report["checked"]], ["fulfilment", "publishing", "rostering"])
             self.assertTrue(all(c["seed"].endswith(".seed.json") for c in report["checked"]))
             self.assertEqual(list(Path(directory).iterdir()), [])
 
@@ -469,6 +470,44 @@ class CommandLineTests(unittest.TestCase):
 
         result = self.intent("--version", cwd=ROOT)
         self.assertEqual(result.stdout.strip(), f"intent {__version__}")
+
+
+class RosteringTests(unittest.TestCase):
+    def setUp(self):
+        _, self.domain, self.seed = load("rostering")
+
+    def test_planner_fills_the_roster_within_every_rule(self):
+        state = self.seed
+        for step in plan(self.domain, self.seed, "roster_filled").actions:
+            state, _ = transition(self.domain, state, step)  # invariants are checked on every step
+        self.assertTrue(achieved(self.domain, state, "roster_filled"))
+        self.assertEqual(evaluations(self.domain, state), {"everyone_works": True})
+        workers = state["Worker"]
+        for shift in state["Shift"].values():
+            if shift["needs_senior"]:
+                self.assertTrue(workers[shift["worker"]]["senior"])
+        self.assertNotEqual(state["Shift"]["d2-morning"]["worker"], "cy")  # on leave
+
+    def test_first_legal_action_executor_gets_stuck(self):
+        state, taken = self.seed, 0
+        while not achieved(self.domain, state, "roster_filled"):
+            for candidate in actions(self.domain, state):
+                try:
+                    state, _ = transition(self.domain, state, candidate)
+                except Rejected:
+                    continue
+                taken += 1
+                break
+            else:
+                break
+        self.assertEqual(taken, 5)
+        self.assertIsNone(state["Shift"]["d3-night"]["worker"])  # both seniors are at their contract limit
+
+    def test_rostering_is_constrained_but_no_first_move_is_fatal(self):
+        analysis = analyse(self.domain, self.seed, "roster_filled")
+        self.assertEqual(analysis.classification, "constrained")
+        self.assertTrue(analysis.dead_ends)
+        self.assertTrue(all(dead.after for dead in analysis.dead_ends))
 
 
 if __name__ == "__main__":

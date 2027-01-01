@@ -71,3 +71,5 @@ jobs:
           intent --spec examples/publishing.intent \
             --db "$RUNNER_TEMP/analyse-publishing.db" analyze publish_approved \
             | python -c 'import json,sys; r=json.load(sys.stdin); assert r["classification"] == "forced", r'
+          intent --spec examples/rostering.intent --db "$RUNNER_TEMP/roster.db" run roster_filled \
+            | python -c 'import json,sys; r=json.load(sys.stdin); assert r["achieved"] and r["evaluations"]["everyone_works"], r'

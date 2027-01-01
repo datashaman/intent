@@ -1,0 +1,19 @@
+{
+  "Worker": {
+    "ana": {"senior": true,  "max_shifts": 2},
+    "ben": {"senior": true,  "max_shifts": 2},
+    "cy":  {"senior": false, "max_shifts": 2},
+    "dee": {"senior": false, "max_shifts": 1}
+  },
+  "Shift": {
+    "d1-morning": {"day": 1, "period": "morning", "needs_senior": false, "worker": null},
+    "d1-night":   {"day": 1, "period": "night",   "needs_senior": true,  "worker": null},
+    "d2-morning": {"day": 2, "period": "morning", "needs_senior": false, "worker": null},
+    "d2-night":   {"day": 2, "period": "night",   "needs_senior": true,  "worker": null},
+    "d3-morning": {"day": 3, "period": "morning", "needs_senior": false, "worker": null},
+    "d3-night":   {"day": 3, "period": "night",   "needs_senior": true,  "worker": null}
+  },
+  "Leave": {
+    "cy-d2": {"worker": "cy", "day": 2}
+  }
+}

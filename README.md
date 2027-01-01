@@ -69,6 +69,43 @@ The interpreter is domain-independent. A second example proves that the same eng
 python -m intent_runtime --spec examples/publishing.intent --db publishing.db run publish_approved
 ```
 
+## A realistic domain: shift rostering
+
+`examples/rostering.intent` fills a three-day roster (six shifts, four workers) under real staffing rules, all written as invariants:
+
+- night shifts need a senior;
+- nobody exceeds their contracted shifts;
+- one shift per person per day;
+- no morning shift straight after a night;
+- approved leave is respected.
+
+There is a single capability, `assign(shift, worker)`, and the objective is simply "every shift has a worker".
+
+```sh
+python -m intent_runtime --spec examples/rostering.intent --db roster.db run roster_filled
+python -m intent_runtime --spec examples/rostering.intent --db roster.db analyse roster_filled
+```
+
+The planner produces a valid roster in which everyone gets at least one shift. `analyse` classifies the objective as **constrained**: of 940 reachable states, 376 are dead, and 596 legal assignments lead into them. No first move is fatal; the traps appear from the second assignment on. A naive executor that always takes the first legal assignment fills five shifts and then gets stuck: it put both seniors on days 1 and 2, which uses up their contracts, so nobody is left for the night of day 3.
+
+### Where it stops scaling
+
+The same rules with slightly bigger rosters, using plain breadth-first search (times from one laptop, indicative only):
+
+| Roster | Plan: states explored | Time |
+|---|---:|---:|
+| 2 days, 4 shifts, 3 workers | 77 | < 0.1 s |
+| 3 days, 6 shifts, 4 workers | 1,648 | 2.6 s |
+| 4 days, 8 shifts, 4 workers | 19,506 | 54 s |
+| 4 days, 8 shifts, 5 workers | over 20,000 (limit hit) | 109 s |
+
+Two things compound:
+
+- **Orderings.** Assignments are independent of one another, but the search treats every subset of filled shifts as a separate state, and there are exponentially many subsets.
+- **Cost per state.** Each state costs about 2.7 ms: invariants with nested quantifiers are re-evaluated over the whole state, and every state is copied and serialised.
+
+A realistic week (21 shifts, 10 staff) is far out of reach. So for domains like this, planner scaling, not external effects, is the first limit Intent hits.
+
 ## Language
 
 ```text
@@ -173,4 +210,4 @@ This is a small-state research prototype, not a production workflow engine.
 - No LLM integration; the eventual role of an LLM would be proposing objectives/plans or translating user intent, not executing unchecked transitions.
 - No general simulation of concurrent, irreversible or nondeterministic effects. A production capability contract would separate predicted effects from observed effects and introduce explicit compensation and idempotency.
 
-The next useful step is to test the DSL against a nontrivial domain with actual externally executable capabilities, while preserving the contract/verification boundary.
+The rostering example shows that plain breadth-first search is the first bottleneck for a nontrivial domain. Useful next steps are search that skips redundant orderings of independent actions (partial-order reduction), cheaper evaluation of invariants, and then externally executable capabilities, preserving the contract/verification boundary throughout.

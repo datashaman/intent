@@ -1,0 +1,51 @@
+domain rostering
+
+# A roster is a fixed set of shifts to fill. The rules below are the whole
+# policy: the runtime derives who works when, and in what order to commit it.
+
+entity Worker:
+    senior: bool
+    max_shifts: int
+
+entity Shift:
+    day: int
+    period: enum(morning, night)
+    needs_senior: bool
+    worker: ref(Worker)?
+
+entity Leave:
+    worker: ref(Worker)
+    day: int
+
+capability assign(shift: Shift, worker: Worker):
+    requires shift.worker == null
+    set shift.worker = worker.id
+    emits ShiftAssigned
+
+invariant senior_cover:
+    forall shift in Shift:
+        shift.needs_senior and shift.worker != null implies exists(w in Worker, w.id == shift.worker and w.senior)
+
+invariant within_contract:
+    forall w in Worker:
+        sum_where(shift in Shift, 1, shift.worker == w.id) <= w.max_shifts
+
+invariant one_shift_per_day:
+    forall shift in Shift:
+        shift.worker != null implies not exists(other in Shift, other.id != shift.id and other.worker == shift.worker and other.day == shift.day)
+
+invariant rest_after_night:
+    forall shift in Shift:
+        shift.period == night and shift.worker != null implies not exists(next in Shift, next.worker == shift.worker and next.period == morning and next.day == shift.day + 1)
+
+invariant leave_respected:
+    forall leave in Leave:
+        not exists(shift in Shift, shift.worker == leave.worker and shift.day == leave.day)
+
+objective roster_filled:
+    ensure forall shift in Shift:
+        shift.worker != null
+
+evaluation everyone_works:
+    forall w in Worker:
+        exists(shift in Shift, shift.worker == w.id)
