@@ -547,7 +547,7 @@ A TOML file with one table per capability: `record_only = true`, an MCP tool ([Â
 | `failure` | What a non-zero exit code means: `"unknown"` (default) or `"not-done"` |
 | `check` | A command that finds out whether the step happened |
 | `idempotent` | `true` if the command may be repeated with the same key; default `false` |
-| `read_only` | `true` if the command only looks at something, such as running tests or waiting for a build, so that an unknown outcome can count as not done; default `false`. Cannot be combined with `check`, `failure` or `idempotent`. *New since v0.5* |
+| `read_only` | `true` if the command only looks at something, such as running tests or waiting for a build, so that an unknown outcome can count as not done; default `false`. Cannot be combined with `check`, `failure` or `idempotent`. *New in v0.6* |
 | `retries` | Extra tries after a step that was not done; default 0 |
 
 Anything else in the file is an error. It is only used when named with `--handlers`, and can run any command, so it needs the same trust as a program.
@@ -569,7 +569,7 @@ Commands run in the directory of the handlers file. They get a JSON object on st
 
 #### 9.4.2 MCP tools
 
-*New since v0.5.* Instead of `command`, a table can have `server`: a handler that calls a tool of an [MCP](https://modelcontextprotocol.io) server. Only servers that Intent starts itself are supported, with protocol version 2026-07-28, or 2024-11-05 up to 2025-11-25.
+*New in v0.6.* Instead of `command`, a table can have `server`: a handler that calls a tool of an [MCP](https://modelcontextprotocol.io) server. Only servers that Intent starts itself are supported, with protocol version 2026-07-28, or 2024-11-05 up to 2025-11-25.
 
 ```toml
 [ship]
