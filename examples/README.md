@@ -5,7 +5,7 @@
 | [Fulfilment](#fulfilment) | Planning around a choice that looks fine but leads nowhere |
 | [Publishing](#publishing) | The same engine in another domain, where the objective is really a script |
 | [Rostering](#rostering) | A realistic problem with many rules and one capability |
-| [Warehouse](#doing-real-work) | Running real commands, including ones that fail or return a value |
+| [Warehouse](#doing-real-work) | Running real commands and MCP tools, including ones that fail or return a value |
 
 Run the commands from the project root. They use `intent`, which `pip install -e .` provides; `python3 -m intent_runtime` is the same without installing. Each example needs its own database file.
 
@@ -164,6 +164,60 @@ Both parcels are cancelled, by number. You can see that in `examples/warehouse/w
 
 Rules can ask whether a returned value is there, but not what it is. [SPEC §3.7](../SPEC.md#37-returned-values) explains why.
 
+### Using an MCP server
+
+A handler can also call a tool of an [MCP](https://modelcontextprotocol.io) server, without a script in between. [courier.py](warehouse/courier.py) is the same pretend courier as an MCP server. It loses the first tracking number too.
+
+`intent mcp-tools` starts a server and prints its tools as a handlers file to finish. It doesn't call any of them:
+
+```sh
+cd examples/warehouse
+intent mcp-tools python3 courier.py
+```
+
+This is its draft for one of the tools. Everything is commented out, and the comments with a space after the `#` are explanations:
+
+```toml
+# book_parcel: Book a parcel, and get its tracking number.
+#   reference (string): Your own reference
+#   sku (string)
+#   quantity (integer)
+# Places in its answer:
+#   number (string)
+#[CAPABILITY]
+#server = ["python3", "courier.py"]
+#tool = "book_parcel"
+#arguments = { reference = "", sku = "", quantity = "" }
+```
+
+And this is the finished version, from [handlers-mcp.toml](warehouse/handlers-mcp.toml):
+
+```toml
+[ship]
+server = ["python3", "courier.py"]
+tool = "book_parcel"
+arguments = { reference = "key", sku = "order.sku", quantity = "order.quantity" }
+returns = { "order.tracking" = "number" }
+timeout = 10
+
+[ship.check]  # looks for a parcel with this step's reference, if the answer to book_parcel was lost
+tool = "find_parcels"
+arguments = { reference = "key" }
+found = "parcels"  # one parcel means that it was shipped, and none that it was not
+returns = { "order.tracking" = "parcels.0.number" }
+```
+
+`key` is different for each step, and the courier keeps it as the reference. That is how `check` finds the right parcel. If a tool takes no reference, there is no safe way to look, and a person has to settle a lost answer.
+
+Run it from the project root as before. Delete `examples/warehouse/world.json` first and use a new database, to start over:
+
+```sh
+intent --spec examples/warehouse/warehouse.intent --db warehouse-mcp.db \
+  run fulfil_orders --handlers examples/warehouse/handlers-mcp.toml
+```
+
+The steps are the same as above. In the handlers file you can mix commands and tools; `reserve` is still a command here. [SPEC §9.4.2](../SPEC.md#942-mcp-tools) has every setting.
+
 ### Writing your own handlers
 
 - Each command gets the step as JSON on standard input. Exit code 0 means it was done, and only then is the new state recorded.
@@ -173,8 +227,6 @@ Rules can ask whether a returned value is there, but not what it is. [SPEC §3.7
 - Such a step is never repeated by itself, unless you set `idempotent = true`.
 - **If a command only looks at something**, such as running tests or waiting for a build, set `read_only = true`. It can then always be run again, so it never needs a `check` or a person. `read_only` and `idempotent` mean what `readOnlyHint` and `idempotentHint` mean for MCP tools, but Intent relies on them, so they have to be true.
 - Every step is written down before it starts, so a crash can't lose track of it.
-
-- **A handler can also call a tool of an MCP server**, without a script. [SPEC §9.4.2](../SPEC.md#942-mcp-tools) has the settings.
 
 Before you use this for real:
 

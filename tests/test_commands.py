@@ -3,9 +3,11 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from intent_runtime import commands, effects
@@ -357,9 +359,16 @@ class CommandLineTests(CommandsTestCase):
         self.assertEqual(result["failed"][0], {"action": "reserve(order=A-small, stock=north)", "error": "exit code 1"})
 
     def test_warehouse_example(self):
+        for name in ("handlers.toml", "handlers-mcp.toml"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                self.directory = Path(directory)
+                self.db = self.directory / "intent.db"
+                self.warehouse_example(name)
+
+    def warehouse_example(self, handlers_file):
         example = ROOT / "examples" / "warehouse"
         world_file = self.directory / "world.json"
-        spec, handlers = ("--spec", str(example / "warehouse.intent")), ("--handlers", str(example / "handlers.toml"))
+        spec, handlers = ("--spec", str(example / "warehouse.intent")), ("--handlers", str(example / handlers_file))
 
         def tracking():
             orders = self.intent(*spec, "status")["state"]["Order"]

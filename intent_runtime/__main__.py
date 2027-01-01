@@ -9,9 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .commands import load_handlers
+from .commands import DEFAULT_TIMEOUT, load_handlers
+from .drafts import draft
 from .effects import Unsettled, resolve, run_with_handlers
 from .language import DomainError, describe, parse, require
+from .mcp import NotCalled, Server
 from .runtime import (
     SOLVERS,
     Journal,
@@ -83,6 +85,20 @@ def check(specs: list[Path], seed: Path | None) -> int:
     return 1 if failed else 0
 
 
+def mcp_tools(server: list[str]) -> int:
+    """Print the tools of an MCP server as a handlers file to finish. Calls none of them."""
+    try:
+        with Server(server, timeout=DEFAULT_TIMEOUT) as running:
+            print(draft(server, running.tools()), end="")
+    except NotCalled as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        return 130
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="intent", description=__doc__)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -126,11 +142,19 @@ def main() -> int:
     )
     check_cmd = sub.add_parser("check", help="parse and type-check specs (and their seeds) without a database")
     check_cmd.add_argument("specs", nargs="*", type=Path, metavar="SPEC", help="specs to check (default: --spec)")
+    tools_cmd = sub.add_parser(
+        "mcp-tools", help="print the tools of an MCP server as a handlers file to finish, without calling any"
+    )
+    tools_cmd.add_argument("server", nargs=argparse.REMAINDER, metavar="SERVER ...", help="how to start the server")
     args = parser.parse_args()
     if args.command == "analyze":
         args.command = "analyse"
     if args.command == "check":
         return check(args.specs or [args.spec], args.seed)
+    if args.command == "mcp-tools":
+        if not args.server:
+            tools_cmd.error("say how to start the server, such as: intent mcp-tools npx -y courier-mcp@1.4.0")
+        return mcp_tools(args.server)
     try:
         source = args.spec.read_text()
         domain = parse(source)

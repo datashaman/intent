@@ -619,6 +619,8 @@ A **`check`** answers done if `found` is a list with exactly one item, and not d
 
 After the call the server's input is closed. If it does not stop within 2 seconds, it is stopped like a command, with its children.
 
+`intent mcp-tools SERVER...` starts a server in the current directory and prints a draft of a handlers file with all its tools. It calls none of them and opens no database. The draft is entirely commented out, whatever the server says. Arguments in it have an empty source, which is not valid until it is filled in.
+
 #### 9.4.3 After a run
 
 `intent attempts` lists all attempts; the `outcome` of an open one is `null`. `intent resolve ID done` or `intent resolve ID not-done` settles an open one. Values are given as `--value order.tracking=1Z999`, once for each. A run that stops with `Unsettled` exits with code 3, and with 1 for any other error. The result of `intent run` lists steps that were not done under `failed`, even if it found another way.
@@ -702,5 +704,5 @@ Out of scope for v0.5 (see also the [README](README.md#limits)): entity creation
 | §9.3 | `test_journal_restart_resumes_and_idempotent_objective` |
 | §9.4 | `tests/test_effects.py`; `CrashTests` kills the process before every database statement and around every real step |
 | §9.4.1 | `tests/test_commands.py` |
-| §9.4.2 | `tests/test_tools.py`, and `tests/test_mcp.py` for the protocol |
+| §9.4.2 | `tests/test_tools.py`, `tests/test_mcp.py` for the protocol, and `tests/test_drafts.py` for `intent mcp-tools` |
 | §9.5 | `AnalysisTests` (one test per classification, plus `test_every_reported_dead_end_is_real`) |

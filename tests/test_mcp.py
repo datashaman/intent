@@ -169,6 +169,24 @@ class ClientTests(unittest.TestCase):
             process = server.process
         self.assertEqual(process.returncode, 0)  # a well-behaved one is not killed
 
+    def test_the_example_courier(self):
+        """A parcel is found by its own reference only. Otherwise a step could be taken for done by mistake."""
+        courier = [sys.executable, str(SERVER.parent.parent / "examples" / "warehouse" / "courier.py")]
+        parcel = {"sku": "WIDGET", "quantity": 1}
+        with mock.patch.dict(os.environ, WAREHOUSE_WORLD=str(self.directory / "world.json")):
+            with Server(courier) as server, self.assertRaises(NoAnswer):
+                server.call("book_parcel", {"reference": "first", **parcel})
+            with Server(courier) as server:
+                self.assertEqual(
+                    returned(server.call("book_parcel", {"reference": "second", **parcel})), {"number": "PARCEL-2"}
+                )
+                for reference, numbers in (("first", ["PARCEL-1"]), ("second", ["PARCEL-2"]), ("third", [])):
+                    found = returned(server.call("find_parcels", {"reference": reference}))
+                    self.assertEqual([parcel["number"] for parcel in found["parcels"]], numbers)
+                for name, arguments in (("cancel_parcel", {"number": "PARCEL-3"}), ("find_parcels", {}), ("lose", {})):
+                    with self.subTest(name), self.assertRaises(ToolError):
+                        server.call(name, arguments)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,28 @@
+# The same as handlers.toml, but the courier is an MCP server, and its tools are called without a script.
+# It started as the output of: intent mcp-tools python3 courier.py
+
+[reserve]
+command = ["python3", "warehouse.py", "reserve"]
+failure = "not-done"  # safe here: warehouse.py saves the reservation as the very last thing it does
+
+[pack]
+record_only = true  # nothing to run; only the new status is recorded
+
+[ship]
+server = ["python3", "courier.py"]
+tool = "book_parcel"
+arguments = { reference = "key", sku = "order.sku", quantity = "order.quantity" }
+returns = { "order.tracking" = "number" }
+timeout = 10
+
+[ship.check]  # looks for a parcel with this step's reference, if the answer to book_parcel was lost
+tool = "find_parcels"
+arguments = { reference = "key" }
+found = "parcels"  # one parcel means that it was shipped, and none that it was not
+returns = { "order.tracking" = "parcels.0.number" }
+
+[cancel]
+server = ["python3", "courier.py"]
+tool = "cancel_parcel"
+arguments = { number = "order.tracking" }  # the number that book_parcel gave
+idempotent = true  # cancelling the same parcel twice does no harm

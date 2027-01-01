@@ -60,6 +60,7 @@ Without installing anything, `python3 -m intent_runtime` does the same as `inten
 | `intent attempts` | List real steps and what became of them |
 | `intent resolve ID done` | Say what happened to a real step when Intent can't tell (or `not-done`) |
 | `intent check SPEC...` | Check specs and their seeds without a database, for an editor or CI |
+| `intent mcp-tools SERVER...` | Print the tools of an MCP server as a handlers file to finish ([example](examples/README.md#using-an-mcp-server)) |
 
 These options go before the command:
 

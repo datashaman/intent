@@ -1,6 +1,6 @@
 # Design: MCP tools as handlers (v0.6)
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. The first two are built, and [SPEC §9.4.2](../SPEC.md#942-mcp-tools) describes the result exactly.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. All of them are built, and [SPEC §9.4.2](../SPEC.md#942-mcp-tools) describes the result exactly.
 
 This builds on [real steps](design-real-steps.md) and [returned values](design-returned-values.md).
 
@@ -108,14 +108,16 @@ intent mcp-tools npx -y courier-mcp
 
 ```toml
 # create_shipment: Book a parcel with the courier.
-# [CAPABILITY]
-# server = ["npx", "-y", "courier-mcp"]
-# tool = "create_shipment"
-# arguments = { reference = "", sku = "", quantity = "" }   # optional: service
-
-# find_shipments: Find parcels by reference. The server says this is read-only. If you agree:
-# read_only = true
+#   reference (string): Your own reference
+#   sku (string)
+#   service (optional, one of normal, express)
+#[CAPABILITY]
+#server = ["npx", "-y", "courier-mcp"]
+#tool = "create_shipment"
+#arguments = { reference = "", sku = "" }
 ```
+
+A tool that is said to be read-only is drafted as the `check` of another step, if its answer can have a list.
 
 ## 6. A small client, not the library
 
