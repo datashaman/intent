@@ -80,6 +80,9 @@ class Handler:
     ``idempotent`` allows an unknown step to be performed again with the same key. Only set it if the other
     system ignores a repeated key.
 
+    ``read_only`` says the step only looks at something, such as running tests or waiting for a build. Then it
+    does not matter whether an unknown step happened: it counts as not done, and may simply be done again.
+
     ``retries`` is how many more times to try a step that was certainly not done, waiting a little longer each
     time. Each of those is a new attempt with a new key.
 
@@ -91,6 +94,11 @@ class Handler:
     idempotent: bool = False
     retries: int = 0
     command: tuple[str, ...] | None = None
+    read_only: bool = False
+
+    def __post_init__(self):
+        needless = self.perform is None or self.check is not None or self.idempotent
+        require(not (self.read_only and needless), "A read-only step needs no check or idempotent")
 
 
 RECORD_ONLY = Handler(None)  # for capabilities with nothing real to do
@@ -122,14 +130,14 @@ def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, H
                 if outcome is not Outcome.DONE:
                     journal.unclear(attempt, report.error)
                     lock.renew()  # whatever the handler says, a process it left behind could still do the step
-                if outcome is Outcome.UNKNOWN:
+                if outcome is Outcome.UNKNOWN:  # only now, because find_out needs to know that nothing is running
                     outcome = find_out(journal, attempt, handler, lock)
                 else:
                     journal.settle(attempt, outcome, "handler", report.returned)
                 if outcome is Outcome.DONE:
                     return revision + 1
                 if retries >= handler.retries:
-                    raise StepFailed(action, report.error)
+                    raise StepFailed(action, report.error and report.error.removeprefix(DONE_BUT))
                 time.sleep(RETRY_DELAY * 2**retries)
                 retries += 1
 
@@ -226,6 +234,9 @@ def check(journal: Journal, attempt: Attempt, handler: Handler, step: Step) -> R
 def find_out(journal: Journal, attempt: Attempt, handler: Handler, lock: Lock) -> Outcome:
     """Settle an attempt whose outcome is unknown, or raise Unsettled (or Busy) and leave it open. Only call
     this with a newly taken lock: a process still running could do the step after a check says "not done"."""
+    if handler.read_only:
+        journal.settle(attempt, Outcome.NOT_DONE, "handler")
+        return Outcome.NOT_DONE
     report, settled_by = check(journal, attempt, handler, describe(journal, attempt, lock)), "check"
     if report.outcome is Outcome.UNKNOWN and handler.idempotent and handler.perform is not None:
         journal.retry(attempt)

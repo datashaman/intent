@@ -516,15 +516,15 @@ Every capability MUST have a `Handler` or be marked `RECORD_ONLY`, which commits
 
 If a process started by the handler is still running after anything but done, nothing can be concluded yet, not even from `NotDone`: the run raises `Busy` and the attempt stays open.
 
-**Settling an unknown outcome.** This happens as soon as the outcome is unknown, or at the start of the next `run_with_handlers` if the last one died:
+**Settling an unknown outcome.** This happens as soon as the outcome is unknown, or at the start of the next `run_with_handlers` if the last one died. If the handler is `read_only`, the attempt is settled as not done, even if the step was done without its value. Otherwise:
 
 1. If the handler has a `check`, call it. Only the answers done and not done settle the attempt. If the capability returns values, `check` answers done by returning them; a plain done shows that the step happened, but not its value.
 2. Otherwise, if the handler is `idempotent`, perform it once more with the same key. Done settles the attempt. Any other result, **including `NotDone`**, does not, because it says nothing about the earlier try; `check` is then asked once more.
 3. Otherwise raise `Unsettled`. The attempt stays open until `resolve(journal, attempt_id, outcome, returned)` closes it, once a person has found out what happened and what was returned.
 
-A step that is not `idempotent` is therefore never performed again unless it is known not to have happened. An attempt that was not done is never reopened; trying the action again is a new attempt with a new key.
+A step that is neither `read_only` nor `idempotent` is therefore never performed again unless it is known not to have happened. An attempt that was not done is never reopened; trying the action again is a new attempt with a new key.
 
-**After a step that was not done**, it is tried again up to `retries` times (default 0), after 1 second, then 2, then 4, and so on. An unknown step is never retried this way.
+**After a step that was not done**, it is tried again up to `retries` times (default 0), after 1 second, then 2, then 4, and so on. An unknown step is never retried this way, unless it was settled as not done.
 
 After the last try, that action (the capability with those exact records) is **ruled out for the rest of the run**, and the run plans again from the current state without it. If it finds no plan, it raises `Blocked`, which lists every step that failed. Work done before that stays done. Nothing is ruled out in the next run.
 
@@ -547,6 +547,7 @@ A TOML file with one table per capability, each either `record_only = true` or:
 | `failure` | What a non-zero exit code means: `"unknown"` (default) or `"not-done"` |
 | `check` | A command that finds out whether the step happened |
 | `idempotent` | `true` if the command may be repeated with the same key; default `false` |
+| `read_only` | `true` if the command only looks at something, such as running tests or waiting for a build, so that an unknown outcome can count as not done; default `false`. Cannot be combined with `check`, `failure` or `idempotent`. *New since v0.5* |
 | `retries` | Extra tries after a step that was not done; default 0 |
 
 Anything else in the file is an error. It is only used when named with `--handlers`, and can run any command, so it needs the same trust as a program.

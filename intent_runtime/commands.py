@@ -175,7 +175,7 @@ def handler_from(settings: Any, directory: Path) -> Handler:
     if "record_only" in settings:
         require(settings == {"record_only": True}, "record_only must be true, with no other settings")
         return RECORD_ONLY
-    known = {"command", "check", "timeout", "failure", "retries", "idempotent"}
+    known = {"command", "check", "timeout", "failure", "retries", "idempotent", "read_only"}
     unknown = sorted(set(settings) - known)
     require(not unknown, f"unknown settings: {', '.join(unknown)}")
     require("command" in settings, "needs a command, or record_only = true")
@@ -187,6 +187,10 @@ def handler_from(settings: Any, directory: Path) -> Handler:
     require(type(retries) is int and retries >= 0, "retries must be 0 or more")
     idempotent = settings.get("idempotent", False)
     require(type(idempotent) is bool, "idempotent must be true or false")
+    read_only = settings.get("read_only", False)
+    require(type(read_only) is bool, "read_only must be true or false")
+    needless = sorted({"check", "failure", "idempotent"} & set(settings)) if read_only else []
+    require(not needless, f"a read-only step needs no {' or '.join(needless)}")
 
     def command(name: str) -> Command:
         argv = settings[name]
@@ -200,4 +204,5 @@ def handler_from(settings: Any, directory: Path) -> Handler:
         idempotent=idempotent,
         retries=retries,
         command=tuple(settings["command"]),
+        read_only=read_only,
     )

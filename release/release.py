@@ -240,8 +240,14 @@ COMMANDS = {
     "tag": tag_commit,
     "publish": publish,
 }
-# The other steps leave nothing behind that matters, so after an interruption they are simply done again.
-FIND = {"commit": find_commit, "push": find_push, "tag": find_tag, "publish": find_publish}
+# Putting the same version in the files again is fine, so for bump there is nothing to find out.
+FIND = {
+    "bump": lambda tag, release: None,
+    "commit": find_commit,
+    "push": find_push,
+    "tag": find_tag,
+    "publish": find_publish,
+}
 
 
 def new(tag):
@@ -272,8 +278,7 @@ def main():
     step = json.load(sys.stdin)
     tag, release = step["bindings"]["release"], step["records"]["release"]
     if sys.argv[1] == "find":
-        find = FIND.get(sys.argv[2])
-        found = find(tag, release) if find else None
+        found = FIND[sys.argv[2]](tag, release)
         print("not-done" if found is None else f"done {json.dumps(found)}" if found else "done")
     elif (returned := COMMANDS[sys.argv[1]](tag, release, step)) is not None:
         print(json.dumps(returned))

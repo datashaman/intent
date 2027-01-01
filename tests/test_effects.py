@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -240,6 +241,37 @@ class OutcomeTests(EffectsTestCase):
         _, attempt = self.stops_with(Unsettled, lost_then_unreachable, idempotent=True)
         self.assertEqual((attempt.outcome, attempt.tries, attempt.error), (None, 2, "could not connect"))
 
+    def test_a_read_only_step_is_never_unsettled(self):
+        def lost(step):
+            self.write(step)
+            raise ConnectionError("lost")
+
+        # Everything but done counts as not done, so the run ends as it does for any step that failed.
+        for perform, reason in ((lost, "ConnectionError: lost"), (lambda step: False, "returned False")):
+            journal, attempt = self.stops_with(Blocked, perform, read_only=True)
+            self.assertEqual((attempt.outcome, attempt.settled_by), (NOT_DONE, "handler"))
+            self.assertIn(reason, attempt.error)
+        # Nothing to settle: the next run does it again, with a new key.
+        before = len(self.world())
+        run_with_handlers(journal, "reserve_orders", self.handlers(read_only=True))
+        self.assertEqual(len(dict(self.world())), before + 2)
+
+        for options in ({"check": self.look}, {"idempotent": True}):
+            with self.assertRaisesRegex(DomainError, "needs no check or idempotent"):
+                Handler(self.write, read_only=True, **options)
+
+    def test_a_read_only_step_that_was_interrupted_is_done_again(self):
+        def interrupted(step):
+            self.write(step)
+            raise KeyboardInterrupt
+
+        journal = self.open()
+        with self.assertRaises(KeyboardInterrupt):
+            run_with_handlers(journal, "reserve_orders", self.handlers(interrupted, read_only=True))
+        self.assertIsNotNone(journal.open_attempt())
+        run_with_handlers(journal, "reserve_orders", self.handlers(read_only=True))
+        self.assertEqual([a.outcome for a in journal.attempts()], [NOT_DONE, DONE, DONE])
+
 
 class AnotherWayTests(EffectsTestCase):
     def test_a_failed_step_is_planned_around(self):
@@ -426,6 +458,20 @@ class ReturnedValueTests(ReturnsTestCase):
         _, attempt, message = self.reserve(lambda step: False)
         self.assertFalse(attempt.lacks_value)
         self.assertIn("may or may not have happened", message)
+
+    def test_a_read_only_step_without_its_value_is_not_done(self):
+        journal = self.open()
+        with self.assertRaises(Blocked) as caught:
+            run_with_handlers(journal, "reserve_orders", self.handlers(lambda step: {}, read_only=True))
+        self.assertNotIn("the step was done", str(caught.exception))
+        self.assertIn("order.confirmation is missing", str(caught.exception))
+        self.assertIsNone(journal.open_attempt())
+        # The same if an earlier run left it open, here because the handler did not say that it was read-only.
+        with self.assertRaises(Unsettled):
+            run_with_handlers(journal, "reserve_orders", self.handlers(lambda step: {}))
+        self.assertTrue(journal.open_attempt().lacks_value)
+        run_with_handlers(journal, "reserve_orders", self.handlers(read_only=True))
+        self.assert_values_are_real(journal)
 
     def test_extra_values_are_ignored(self):
         journal = self.open()
@@ -632,6 +678,7 @@ class CrashTests(EffectsTestCase):
             "person": self.handlers(),
             "check": self.handlers(check=self.look),
             "idempotent": self.handlers(idempotent=True),
+            "read-only": self.handlers(read_only=True),
             "mixed": self.handlers(check=self.look) | {"pack": RECORD_ONLY},
         }
 
@@ -663,7 +710,7 @@ class CrashTests(EffectsTestCase):
                         journal,
                         objective,
                         {
-                            name: Handler(handler.perform and dying(handler.perform), handler.check, handler.idempotent)
+                            name: replace(handler, perform=handler.perform and dying(handler.perform))
                             for name, handler in handlers.items()
                         },
                     )
@@ -703,8 +750,11 @@ class CrashTests(EffectsTestCase):
             world = self.world()
             if mode == "idempotent":
                 world = list(dict.fromkeys(world))  # the other system ignores a key it has seen
+            done = [a.key for a in journal.attempts() if a.outcome is DONE]
+            if mode == "read-only":
+                world = [(key, action) for key, action in world if key in done]  # earlier tries do not matter
             self.assertEqual([action for _, action in world], real)
-            self.assertEqual([key for key, _ in world], [a.key for a in journal.attempts() if a.outcome is DONE])
+            self.assertEqual([key for key, _ in world], done)
             self.assert_values_are_real(journal)
 
     def fresh_world(self, name):
@@ -732,6 +782,7 @@ class CrashTests(EffectsTestCase):
                     for _ in range(6):
                         status = self.run_and_die("fulfil_orders", self.modes()[mode], rng.randint(1, 50))
                         if status == 3:
+                            self.assertEqual(mode, "person")
                             with Journal(self.db, self.source, self.domain, self.seed) as journal:
                                 self.settle_by_hand(journal)
                     self.assert_recovers("fulfil_orders", mode, self.modes()[mode])
@@ -742,7 +793,9 @@ class ReturnedValueCrashTests(ReturnsTestCase, CrashTests):
 
     def modes(self):
         return {
-            name: handlers for name, handlers in super().modes().items() if name in ("person", "check", "idempotent")
+            name: handlers
+            for name, handlers in super().modes().items()
+            if name in ("person", "check", "idempotent", "read-only")
         }
 
     def returned_by(self, attempt):

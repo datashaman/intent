@@ -171,6 +171,7 @@ Rules can ask whether a returned value is there, but not what it is. [SPEC §3.7
 - **If a step certainly did not happen**, Intent looks for another legal way to reach the objective. If there is none, it stops and lists what failed.
 - **If it is unclear**, for example after a timeout, Intent runs your `check` command. Without one it stops with exit code 3. Find out what happened, then run `intent resolve ID done` or `intent resolve ID not-done`.
 - Such a step is never repeated by itself, unless you set `idempotent = true`.
+- **If a command only looks at something**, such as running tests or waiting for a build, set `read_only = true`. It can then always be run again, so it never needs a `check` or a person. `read_only` and `idempotent` mean what `readOnlyHint` and `idempotentHint` mean for MCP tools, but Intent relies on them, so they have to be true.
 - Every step is written down before it starts, so a crash can't lose track of it.
 
 Before you use this for real:

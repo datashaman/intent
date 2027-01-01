@@ -177,6 +177,27 @@ class CommandTests(CommandsTestCase):
         self.run_reserve('command = ["./lost"]\nretries = 5', Unsettled)
         self.assertEqual(len(self.world()), 1)
 
+    def test_a_read_only_command_can_always_be_run_again(self):
+        for body, reason in (
+            ("sys.exit(1)", "exit code 1"),
+            ("os.kill(os.getpid(), signal.SIGTERM)", "killed by signal 15"),
+            ("time.sleep(30)", "timed out after 0.5 seconds"),
+        ):
+            with self.subTest(body):
+                self.script("look", body)
+                settings = 'command = ["./look"]\nread_only = true\ntimeout = 0.5'
+                _, attempt = self.run_reserve(settings, Blocked)
+                self.assertEqual(attempt.outcome, Outcome.NOT_DONE)
+                self.assertIn(reason, attempt.error)
+
+        # Unlike other steps, it can be retried even if its outcome was unclear.
+        self.script(
+            "second", "record(); open('ledger').read().count('\\n') > 1 or os.kill(os.getpid(), signal.SIGKILL)"
+        )
+        with mock.patch.object(effects, "RETRY_DELAY", 0):
+            journal, _ = self.run_reserve('command = ["./second"]\nread_only = true\nretries = 1')
+        self.assertEqual([a.outcome for a in journal.attempts()], [Outcome.NOT_DONE, Outcome.DONE, Outcome.DONE])
+
 
 class ReturnedValueCommandTests(ReturnsTestCase, CommandsTestCase):
     """Reservations return order.confirmation, an int."""
@@ -266,6 +287,9 @@ class HandlersFileTests(CommandsTestCase):
             (command + "check = 'x'", "check must be a list of strings"),
             (command + "idempotnt = true", "unknown settings: idempotnt"),
             (command + "idempotent = 'yes'", "idempotent must be true or false"),
+            (command + "read_only = 1", "read_only must be true or false"),
+            (command + "read_only = true\ncheck = ['x']\nfailure = 'unknown'", "needs no check or failure"),
+            (command + "read_only = true\nidempotent = false", "needs no idempotent"),
             (command + "failure = 'done'", "failure must be"),
             (command + "failure = []", "failure must be"),
             (command + "timeout = 0", "timeout must be"),
