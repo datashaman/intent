@@ -177,6 +177,7 @@ Rules can ask whether a returned value is there, but not what it is. [SPEC §3.7
 Before you use this for real:
 
 - A handlers file can run any command, so only use one you trust.
+- If your command starts another program, Intent has to be able to stop it. Otherwise that program could finish the work after Intent has recorded that it was not done. By default this works. It does not if the program gets a session of its own (`start_new_session` in Python, or `setsid`), which MCP's Python library does with the servers it starts. In that case, keep the file descriptor in `INTENT_LOCK_FD` open in that program, so that Intent at least sees that it is still running.
 - The output of failed commands is saved in the database, and may contain secrets.
 - Don't use Intent v0.2.0 on a database that has done real work. It would mark steps as done without doing them.
 

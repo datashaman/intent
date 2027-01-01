@@ -561,7 +561,7 @@ Commands run in the directory of the handlers file. They get a JSON object on st
 | could not be started | not done |
 | is ended by a signal, or stopped because it took too long | unknown |
 
-- A command that takes too long is asked to stop (`SIGTERM`), then killed 5 seconds later, together with the processes it started. Interrupting Intent with Ctrl-C does the same, and leaves the attempt open.
+- A command that takes too long is asked to stop (`SIGTERM`), then killed 5 seconds later, together with the processes it started, except those that moved to another session or process group. Such a process can still do the step after it was found not to have happened, unless it keeps the lock. Interrupting Intent with Ctrl-C does the same, and leaves the attempt open.
 - If the capability returns values, the command MUST print them on standard output as one JSON object, such as `{"order.tracking": "1Z999"}`, and nothing else. Messages go to standard error.
 - `check` MUST print `done` or `not-done` and exit with code 0. If the capability returns values, they follow on the same line: `done {"order.tracking": "1Z999"}`. Anything else settles nothing. An exit code alone is not enough, because a script that merely breaks also exits with a code such as 1.
 - What the command prints is not shown. After anything but done, the last part of it (up to 4,096 characters, with the reason) is kept in the attempt. It can contain secrets.
