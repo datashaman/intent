@@ -1,6 +1,6 @@
 # Design: MCP servers over the web
 
-**Status:** accepted, with all recommendations in [§8](#8-decisions). Not built yet.
+**Status:** accepted, with all recommendations in [§8](#8-decisions). The first stage in [§9](#9-building-and-testing-it) is built, and can't be used from a handlers file yet.
 
 This builds on [MCP tools as handlers](design-mcp-tools.md) and [combining values in MCP arguments](design-combined-arguments.md).
 
@@ -15,6 +15,8 @@ Intent can only use MCP servers that it starts itself. Most hosted services offe
 | MCP's Python library 2.4.1 (July 2026) | written as an async function | not shipped |
 | the same | written as an ordinary function | **shipped anyway** |
 | MCP's Python library 1.12.0 (older) | either | **shipped anyway** |
+
+*Found while building the client:* older servers don't take hanging up for cancelling, and expect a message that says so. Intent now sends one when it gives up. That stopped the async function on the older server too, but not the ordinary one.
 
 Intent can't see how a tool is written. So after hanging up, the step may still happen, and nothing tells Intent when that is over. If Intent itself is killed, there is no local process to hold the lock either, so the next run can't see that something is still going on.
 
@@ -88,7 +90,10 @@ I recommend extending Intent's own client again, with Python's standard library.
 
 - **Versions:** July 2026, and the older ones back to March 2025. Those need a handshake and a session number, which my trial also did. The oldest way, from 2024, is deprecated and left out.
 - **Answers:** either a single message or a stream. The protocol requires both.
-- **One time limit** for everything, as now.
+- **One time limit** for everything, as now. Only looking up the address of a server can take longer, and nothing has been sent by then.
+- **Arguments in headers:** a tool can ask for some of its arguments to be sent in a header as well, and the protocol requires clients to do it. A tool that asks for it in a way that isn't allowed is left out of the list.
+
+*Built:* `web.py` has about 400 lines, twice my guess. Most of the difference is in saying exactly what went wrong, and in what older servers need.
 
 `intent mcp-tools` works too. What follows the address is the token command:
 
@@ -113,7 +118,7 @@ intent mcp-tools https://api.githubcopilot.com/mcp/ gh auth token
 
 ## 9. Building and testing it
 
-1. **The client**, tested against a misbehaving pretend server that hangs up, answers halfway, redirects, and sends streams in pieces.
+1. **The client** (built), tested against a misbehaving pretend server that hangs up, answers halfway, redirects, and sends streams in pieces.
 2. **Handlers:** `url`, `token`, and the rule in §5. The test from §1 becomes permanent.
 3. **Help and a trial:** `intent mcp-tools` with an address, the documentation, and the lost-answer cases on a real hosted server.
 

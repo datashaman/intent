@@ -1,4 +1,5 @@
-"""A small client for MCP servers that we start ourselves and talk to over standard input and output.
+"""A small client for MCP servers. The ones here we start ourselves, and talk to over standard input and output.
+web.py has the ones that somebody else runs.
 
 All it does is list tools and call one. What matters is being exact about whether the tool may have run: until
 the call is sent it certainly has not, and after that only a clear answer tells. docs/design-mcp-tools.md
@@ -27,6 +28,7 @@ PROBE = 5.0  # seconds before we also try the handshake. Old servers may ignore 
 GRACE = 2.0  # seconds for a server to stop by itself, and then again after asking it to
 MESSAGE_LIMIT = 10_000_000  # bytes
 CLIENT = {"name": "intent", "version": __version__}
+HANDSHAKE = {"protocolVersion": OLD_VERSIONS[0], "capabilities": {}, "clientInfo": CLIENT}
 
 
 class NotCalled(Exception):
@@ -41,44 +43,11 @@ class NoAnswer(Exception):
     """The server gave no clear answer, so a tool that was called may or may not have run."""
 
 
-class Server:
-    """A running MCP server. Use it in a ``with`` statement, which starts and stops it.
+class Client:
+    """What we ask any MCP server, whichever way the messages travel."""
 
-    It gets its own session, so that stopping it also stops its children. ``timeout`` is in seconds, from starting
-    the server to the last answer. ``pass_fds`` are files to keep open in it, such as the lock on a database.
-    ``stderr`` is where its messages go.
-    """
-
-    def __init__(
-        self,
-        argv: Sequence[str],
-        directory: str | Path | None = None,
-        timeout: float | None = None,
-        pass_fds: Sequence[int] = (),
-        stderr: Any = None,
-    ):
-        self.argv, self.directory, self.timeout = list(argv), directory, timeout
-        self.pass_fds, self.stderr = tuple(pass_fds), stderr
-        self.process: subprocess.Popen | None = None
-        self.modern = True  # whether it speaks VERSION, and not one of OLD_VERSIONS
-
-    def __enter__(self) -> Server:
-        self.deadline = None if self.timeout is None else time.monotonic() + self.timeout
-        try:
-            self._start()
-            self._connect()
-        except NoAnswer as exc:
-            self._stop()
-            raise NotCalled(f"{self.argv[0]}: {exc}") from None
-        except OSError as exc:
-            raise NotCalled(f"could not start {self.argv[0]}: {exc.strerror or exc}") from None
-        except BaseException:
-            self._stop()
-            raise
-        return self
-
-    def __exit__(self, *_) -> None:
-        self._stop()
+    modern = True  # whether it speaks VERSION, and not one of OLD_VERSIONS
+    last_id = 0
 
     def tools(self) -> list[dict[str, Any]]:
         """Every tool, as the server describes it. Raises NotCalled if it can't say."""
@@ -109,6 +78,91 @@ class Server:
             raise ToolError(text(result) or "the tool failed without saying why")
         return result
 
+    def _is_modern(self, reply: dict[str, Any]) -> bool:
+        """What a reply to "server/discover" says. Raises NoAnswer for a new server without our version."""
+        error, result = reply.get("error"), reply.get("result")
+        if type(error) is dict:
+            data = error.get("data")
+            versions = data.get("supported") if error.get("code") == -32022 and type(data) is dict else None
+        else:
+            versions = result.get("supportedVersions") if type(result) is dict else None
+        if (
+            type(versions) is not list
+            or any(version in OLD_VERSIONS for version in versions)
+            and VERSION not in versions
+        ):
+            return False
+        if VERSION not in versions or error is not None:
+            raise NoAnswer(f"the server only knows other versions of MCP: {', '.join(map(str, versions))}")
+        return True
+
+    def _ask(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        reply = self._request(method, params)
+        if "error" in reply:
+            raise ToolError(reason(reply))
+        result = reply.get("result")
+        if type(result) is not dict:
+            raise NoAnswer("the server sent a reply without a result")
+        kind = result.get("resultType", "complete")
+        if kind == "input_required":
+            raise NoAnswer("the server asked for more input, which we can't give")
+        if kind != "complete":
+            raise NoAnswer(f"the server sent a result of an unknown type: {kind!r}")
+        return result
+
+    def _message(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if self.modern:
+            about = {"protocolVersion": VERSION, "clientCapabilities": {}, "clientInfo": CLIENT}
+            params = {**params, "_meta": {f"io.modelcontextprotocol/{name}": value for name, value in about.items()}}
+        self.last_id += 1
+        return {"id": self.last_id, "method": method, "params": params}
+
+    def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Send a request and return the reply to it. Raises NoAnswer."""
+        raise NotImplementedError
+
+
+class Server(Client):
+    """A running MCP server. Use it in a ``with`` statement, which starts and stops it.
+
+    It gets its own session, so that stopping it also stops its children. ``timeout`` is in seconds, from starting
+    the server to the last answer. ``pass_fds`` are files to keep open in it, such as the lock on a database.
+    ``stderr`` is where its messages go.
+    """
+
+    def __init__(
+        self,
+        argv: Sequence[str],
+        directory: str | Path | None = None,
+        timeout: float | None = None,
+        pass_fds: Sequence[int] = (),
+        stderr: Any = None,
+    ):
+        self.argv, self.directory, self.timeout = list(argv), directory, timeout
+        self.pass_fds, self.stderr = tuple(pass_fds), stderr
+        self.process: subprocess.Popen | None = None
+
+    def __enter__(self) -> Server:
+        self.deadline = None if self.timeout is None else time.monotonic() + self.timeout
+        try:
+            self._start()
+            self._connect()
+        except NoAnswer as exc:
+            self._stop()
+            raise NotCalled(f"{self.argv[0]}: {exc}") from None
+        except OSError as exc:
+            raise NotCalled(f"could not start {self.argv[0]}: {exc.strerror or exc}") from None
+        except BaseException:
+            self._stop()
+            raise
+        return self
+
+    def __exit__(self, *_) -> None:
+        self._stop()
+
+    def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return self._reply(self._send(method, params))[1]
+
     def _start(self) -> None:
         self.buffer, self.messages, self.last_id = bytearray(), deque(), 0
         self.process = subprocess.Popen(
@@ -137,9 +191,7 @@ class Server:
         if reply is not None and self._is_modern(reply):
             return
         self.modern = False
-        handshake = self._send(
-            "initialize", {"protocolVersion": OLD_VERSIONS[0], "capabilities": {}, "clientInfo": CLIENT}
-        )
+        handshake = self._send("initialize", HANDSHAKE)
         # Without a reply yet, it may only have been slow to start. Then an answer to either one will do.
         waiting = {handshake} if reply is not None else {handshake, probe}
         while True:
@@ -156,50 +208,11 @@ class Server:
                 break
             if not waiting:
                 raise NoAnswer(f"the server did not accept any version of MCP that we know: {reason(reply)}")
-        result = reply.get("result")
-        version = result.get("protocolVersion") if type(result) is dict else None
-        if version not in OLD_VERSIONS:
-            raise NoAnswer(f"the server wants version {version!r} of MCP, which we do not know")
+        agreed(reply, OLD_VERSIONS)
         self._write({"method": "notifications/initialized"})
 
-    def _is_modern(self, reply: dict[str, Any]) -> bool:
-        """What a reply to "server/discover" says. Raises NoAnswer for a new server without our version."""
-        error, result = reply.get("error"), reply.get("result")
-        if type(error) is dict:
-            data = error.get("data")
-            versions = data.get("supported") if error.get("code") == -32022 and type(data) is dict else None
-        else:
-            versions = result.get("supportedVersions") if type(result) is dict else None
-        if (
-            type(versions) is not list
-            or any(version in OLD_VERSIONS for version in versions)
-            and VERSION not in versions
-        ):
-            return False
-        if VERSION not in versions or error is not None:
-            raise NoAnswer(f"the server only knows other versions of MCP: {', '.join(map(str, versions))}")
-        return True
-
-    def _ask(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        _, reply = self._reply(self._send(method, params))
-        if "error" in reply:
-            raise ToolError(reason(reply))
-        result = reply.get("result")
-        if type(result) is not dict:
-            raise NoAnswer("the server sent a reply without a result")
-        kind = result.get("resultType", "complete")
-        if kind == "input_required":
-            raise NoAnswer("the server asked for more input, which we can't give")
-        if kind != "complete":
-            raise NoAnswer(f"the server sent a result of an unknown type: {kind!r}")
-        return result
-
     def _send(self, method: str, params: dict[str, Any]) -> int:
-        if self.modern:
-            about = {"protocolVersion": VERSION, "clientCapabilities": {}, "clientInfo": CLIENT}
-            params = {**params, "_meta": {f"io.modelcontextprotocol/{name}": value for name, value in about.items()}}
-        self.last_id += 1
-        self._write({"id": self.last_id, "method": method, "params": params})
+        self._write(self._message(method, params))
         return self.last_id
 
     def _write(self, message: dict[str, Any]) -> None:
@@ -222,9 +235,7 @@ class Server:
             message = self.messages.popleft()
             if "method" in message:
                 if "id" in message and not self.modern:  # new servers don't ask anything this way
-                    known = message["method"] == "ping"
-                    answer = {"result": {}} if known else {"error": {"code": -32601, "message": "not supported"}}
-                    self._write({"id": message["id"], **answer})
+                    self._write(declined(message))
             elif message.get("id") in ids:
                 return message["id"], message
 
@@ -251,11 +262,9 @@ class Server:
         *lines, rest = self.buffer.split(b"\n")
         self.buffer = bytearray(rest)
         if len(rest) > MESSAGE_LIMIT:
-            raise NoAnswer(f"the server sent a message of more than {MESSAGE_LIMIT:,} bytes")
+            raise too_large()
         for line in lines:
-            with contextlib.suppress(ValueError, RecursionError):
-                found = json.loads(line)
-                self.messages.extend(m for m in (found if type(found) is list else [found]) if type(m) is dict)
+            self.messages.extend(messages_in(line))
 
     def _stop(self) -> None:
         """Let the server finish by itself, then stop it and whatever it started."""
@@ -271,6 +280,35 @@ class Server:
         finally:
             stop(process, GRACE)
             process.stdout.close()
+
+
+def messages_in(data: bytes) -> list[dict[str, Any]]:
+    """The messages in some JSON, or none if it is something else. Older servers can send several at once."""
+    try:
+        found = json.loads(data)
+    except (ValueError, RecursionError):
+        return []
+    return [message for message in (found if type(found) is list else [found]) if type(message) is dict]
+
+
+def too_large() -> NoAnswer:
+    return NoAnswer(f"the server sent a message of more than {MESSAGE_LIMIT:,} bytes")
+
+
+def agreed(reply: dict[str, Any], known: Sequence[str]) -> str:
+    """The version that an older server chose in the handshake. Raises NoAnswer if we don't know it."""
+    result = reply.get("result")
+    version = result.get("protocolVersion") if type(result) is dict else None
+    if version not in known:
+        raise NoAnswer(f"the server wants version {version!r} of MCP, which we do not know")
+    return version
+
+
+def declined(question: dict[str, Any]) -> dict[str, Any]:
+    """Our answer to something that an older server asks us."""
+    known = question["method"] == "ping"
+    answer = {"result": {}} if known else {"error": {"code": -32601, "message": "not supported"}}
+    return {"id": question["id"], **answer}
 
 
 def reason(reply: dict[str, Any]) -> str:

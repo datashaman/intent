@@ -165,6 +165,37 @@ def tools(cursor):
     return result(tools=real_tools() if "real" in QUIRKS else TOOLS)
 
 
+def reply_to(message, ready):
+    """The reply to a message, or None for silence. ``ready`` is whether an old server had its handshake."""
+    method, params = message["method"], message.get("params", {})
+    if "old" in QUIRKS:
+        if method == "initialize":
+            version = "1999-01-01" if "ancient" in QUIRKS else OLD
+            about = {"protocolVersion": version, "capabilities": {}, "serverInfo": {"name": "t", "version": "1"}}
+            return None if "mute" in QUIRKS else result(**about)
+        if method.startswith("notifications/"):
+            return None
+        if not ready:
+            if "fragile" in QUIRKS:
+                sys.exit(1)
+            return None if "silent" in QUIRKS else {"error": {"code": -32601, "message": "what?"}}
+        if method == "server/discover":
+            return {"error": {"code": -32601, "message": "what?"}}
+        assert "_meta" not in params
+    else:
+        versions = ["2027-12-25"] if "newer" in QUIRKS else [OLD] if "admits" in QUIRKS else [NEW, OLD]
+        about = params.get("_meta", {})
+        if method == "initialize":
+            return {"error": {"code": -32022, "message": "too late", "data": {"supported": versions}}}
+        if "newer" in QUIRKS and "strict" in QUIRKS:
+            return {"error": {"code": -32022, "message": "too old", "data": {"supported": versions}}}
+        if about.get("io.modelcontextprotocol/protocolVersion") != NEW:
+            return {"error": {"code": -32602, "message": "which version?"}}
+        if method == "server/discover":
+            return result(supportedVersions=versions, capabilities={"tools": {}})
+    return tools(params.get("cursor")) if method == "tools/list" else call(params["name"], params["arguments"])
+
+
 def main():
     if "slow" in QUIRKS:
         time.sleep(0.6)
@@ -178,40 +209,10 @@ def main():
     ready = False
     while True:
         message = receive()
-        method, params = message["method"], message.get("params", {})
-        if "old" in QUIRKS:
-            if method == "initialize" and "mute" in QUIRKS:
-                continue
-            if method == "initialize":
-                version = "1999-01-01" if "ancient" in QUIRKS else OLD
-                reply = result(protocolVersion=version, capabilities={}, serverInfo={"name": "t", "version": "1"})
-            elif method == "notifications/initialized":
-                ready = True
-                continue
-            elif not ready:
-                if "fragile" in QUIRKS:
-                    sys.exit(1)
-                if "silent" in QUIRKS:
-                    continue
-                reply = {"error": {"code": -32601, "message": "what?"}}
-            else:
-                assert "_meta" not in params
-                reply = None
-        else:
-            versions = ["2027-12-25"] if "newer" in QUIRKS else [OLD] if "admits" in QUIRKS else [NEW, OLD]
-            about = params.get("_meta", {})
-            if method == "initialize":
-                reply = {"error": {"code": -32022, "message": "too late", "data": {"supported": versions}}}
-            elif "newer" in QUIRKS and "strict" in QUIRKS:
-                reply = {"error": {"code": -32022, "message": "too old", "data": {"supported": versions}}}
-            elif about.get("io.modelcontextprotocol/protocolVersion") != NEW:
-                reply = {"error": {"code": -32602, "message": "which version?"}}
-            elif method == "server/discover":
-                reply = result(supportedVersions=versions, capabilities={"tools": {}})
-            else:
-                reply = None
+        reply = reply_to(message, ready)
+        ready = ready or message["method"] == "notifications/initialized"
         if reply is None:
-            reply = tools(params.get("cursor")) if method == "tools/list" else call(params["name"], params["arguments"])
+            continue
         if "deaf" in QUIRKS:
             send({"id": message["id"], **reply})
             time.sleep(60)
