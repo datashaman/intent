@@ -78,16 +78,20 @@ def expression(source: str) -> ast.expr:
     """Handle top-level infix implication, then parse a restricted grammar."""
     try:
         depth = 0
+        seen_operand = False
         for token in tokenize.generate_tokens(io.StringIO(source).readline):
             if token.string in ("(", "[", "{"):
                 depth += 1
             elif token.string in (")", "]", "}"):
                 depth -= 1
-            elif depth == 0 and token.type == tokenize.NAME and token.string == "implies":
+            elif (depth == 0 and seen_operand and token.type == tokenize.NAME
+                  and token.string == "implies"):
+                # Infix form only; a leading ``implies(a, b)`` is the call form.
                 left = expression(source[:token.start[1]].strip())
                 right = expression(source[token.end[1]:].strip())
                 return ast.Call(func=ast.Name(id="implies", ctx=ast.Load()),
                                 args=[left, right], keywords=[])
+            seen_operand = True
         node = ast.parse(source, mode="eval")
     except (SyntaxError, tokenize.TokenError) as exc:
         raise DomainError(f"Invalid expression: {source}") from exc

@@ -6,15 +6,17 @@ Intent is a small, dependency-free Python interpreter for a readable domain-spec
 
 ## Run
 
-From the extracted project directory, using Python 3.11+:
+From the project root, using Python 3.11+ (no third-party dependencies):
 
 ```sh
-python -m unittest discover -s tests -v
+python -m unittest -v
 python -m intent_runtime --db fulfilment.db plan fulfil_orders
 python -m intent_runtime --db fulfilment.db run fulfil_orders
 python -m intent_runtime --db fulfilment.db status
 python -m intent_runtime --db fulfilment.db events
 ```
+
+Optionally, `pip install -e .` (in a virtualenv) also installs an `intent` command that is the same as `python -m intent_runtime`. The default `--spec` and `--seed` paths are relative, so run it from the project root or pass them explicitly. Generated `*.db` files are git-ignored.
 
 A second run of an achieved objective performs no additional transitions. Use a new database filename to start from the seed again. Existing databases are pinned to the specification hash; changing the DSL requires a new database in this version.
 

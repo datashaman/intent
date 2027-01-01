@@ -65,8 +65,9 @@ def validate_state(domain: Domain, state: State) -> None:
                          "enum": type(value) is str and value in spec.values,
                          "ref": type(value) is str}[spec.kind]
                 require(valid, f"{entity}/{entity_id}.{name}: invalid {spec.kind}")
-                if spec.kind == "ref":
-                    require(value in state[spec.values[0]], f"{entity}/{entity_id}.{name}: missing referenced entity")
+                if spec.kind == "ref" and value not in state[spec.values[0]]:
+                    # Data-dependent, like an invariant: an illegal state, not a spec error.
+                    raise Rejected(f"{entity}/{entity_id}.{name}: missing referenced entity")
     for name, predicate in domain.invariants.items():
         if not boolean(evaluate(predicate, domain, state)):
             raise Rejected(f"Invariant violated: {name}")
@@ -157,9 +158,15 @@ class Journal:
     """Stores a snapshot and an append-only event per committed transition."""
     def __init__(self, filename: str | Path, specification: str, domain: Domain, seed: State):
         self.connection = sqlite3.connect(filename, isolation_level=None)
+        try:
+            self._initialise(specification, domain, seed)
+        except BaseException:
+            self.connection.close()
+            raise
+
+    def _initialise(self, specification: str, domain: Domain, seed: State) -> None:
         self.domain = domain
         digest = hashlib.sha256(specification.encode()).hexdigest()
-        self.connection.execute("PRAGMA foreign_keys=ON")
         self.connection.executescript("""
             CREATE TABLE IF NOT EXISTS runtime_state (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -172,8 +179,8 @@ class Journal:
                 committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        self.connection.execute("BEGIN IMMEDIATE")
         try:
-            self.connection.execute("BEGIN IMMEDIATE")
             row = self.connection.execute("SELECT spec_hash FROM runtime_state WHERE singleton=1").fetchone()
             if row is None:
                 validate_state(domain, seed)
@@ -181,9 +188,8 @@ class Journal:
             else:
                 require(row[0] == digest, "Database belongs to a different specification; use a new database")
             self.connection.execute("COMMIT")
-        except Exception:
+        except BaseException:
             self.connection.execute("ROLLBACK")
-            self.connection.close()
             raise
 
     def snapshot(self) -> tuple[int, State]:
@@ -206,7 +212,7 @@ class Journal:
                                     (revision, cap.event, action.capability, json.dumps(dict(action.bindings)), json.dumps(changes)))
             self.connection.execute("COMMIT")
             return revision
-        except Exception:
+        except BaseException:
             self.connection.execute("ROLLBACK")
             raise
 

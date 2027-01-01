@@ -1,6 +1,7 @@
 """CLI for the Intent DSL prototype (Python 3.11+, standard library only)."""
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -44,7 +45,7 @@ def main() -> int:
             else:
                 output = journal.events()
             print(json.dumps(output, indent=2))
-    except (DomainError, OSError, ValueError) as exc:
+    except (DomainError, OSError, ValueError, sqlite3.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 0

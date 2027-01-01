@@ -1,5 +1,6 @@
 import copy
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -112,6 +113,27 @@ class RuntimeTests(unittest.TestCase):
                 pass
             with self.assertRaisesRegex(DomainError, "different specification"):
                 Journal(db, self.source + "\n# different", self.domain, self.seed)
+
+    def test_implies_call_form_matches_infix_form(self):
+        call = self.source.replace("order.paid implies order.status == shipped",
+                                   "implies(order.paid, order.status == shipped)")
+        self.assertNotEqual(call, self.source)
+        domain = parse(call)
+        self.assertEqual(len(plan(domain, self.seed, "fulfil_orders").actions), 6)
+
+    def test_dangling_reference_is_rejected_not_a_crash(self):
+        domain = parse(self.source.replace("set order.stock = stock.id", "set order.stock = order.sku"))
+        with self.assertRaisesRegex(Rejected, "missing referenced entity"):
+            transition(domain, self.seed, action("reserve", order="A-small", stock="south"))
+        with self.assertRaises(NoPlan):
+            plan(domain, self.seed, "fulfil_orders")
+
+    def test_journal_closes_connection_when_setup_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "bad.db"
+            db.write_text("not a database")
+            with self.assertRaises(sqlite3.DatabaseError):
+                Journal(db, self.source, self.domain, self.seed)
 
     def test_unrelated_domain_uses_same_runtime(self):
         source, domain, seed = load("publishing")
