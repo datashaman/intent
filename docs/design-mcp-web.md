@@ -1,6 +1,6 @@
 # Design: MCP servers over the web
 
-**Status:** accepted, with all recommendations in [§8](#8-decisions). Everything in [§9](#9-building-and-testing-it) is built, except for the trial with a token on a hosted server.
+**Status:** accepted, with all recommendations in [§8](#8-decisions). Everything in [§9](#9-building-and-testing-it) is built and tried.
 
 This builds on [MCP tools as handlers](design-mcp-tools.md) and [combining values in MCP arguments](design-combined-arguments.md).
 
@@ -126,5 +126,7 @@ intent mcp-tools https://api.githubcopilot.com/mcp/ gh auth token
 3. **Help** (built) **and a trial:** `intent mcp-tools` with an address, the documentation, and the lost-answer cases on a real hosted server.
 
 For that trial I'd use GitHub's hosted server and the test repository. It means sending an access token to `api.githubcopilot.com`, so I'll ask first. So far I have only asked that server what it needs, without logging in.
+
+**What the trial showed.** I lost answers on purpose: on the way back, by hanging up after 0.05 to 0.7 seconds, and by killing Intent during the call. No issue was created twice, and the token didn't end up in any file. But the `check` in §2 doesn't work there: `search_issues` on the hosted server searches by meaning, and returned 14 similar issues instead of the right one. Thanks to `contains_key`, Intent then stopped for a person. With `list_issues`, newest first, it found the right issue in seconds, without a person. I also ran into GitHub's limit on searches, which Intent rightly did not take for "not done".
 
 Nothing changes in the language or the database.

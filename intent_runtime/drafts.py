@@ -26,7 +26,8 @@ INTRODUCTION = """\
 # - Arguments with a fixed value go in constants instead, such as constants = { service = "express" }.
 # - If the capability returns values, say where they are: returns = { "order.tracking" = "number" }.
 # - A tool that changes nothing can be the check of another step. Then found is the list of what it finds. If
-#   that can have other things in it, such as similar ones, add contains_key = true.
+#   that can have other things in it, such as similar ones, add contains_key = true. A tool that lists the newest
+#   things is often better than a search, which may only look for something similar.
 # - Or it can be a step of its own, with read_only = true and no found.
 """
 STARTED = """\

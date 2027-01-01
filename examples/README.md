@@ -223,22 +223,23 @@ If the key is there, the step was done. If not, that proves nothing, because `gi
 
 To search for the key with a tool, use `found` and `contains_key` together. Searches often return things that are only similar, and without `contains_key`, a single one of those would count as done.
 
-If a search finds nothing, that proves nothing either. New issues on GitHub, for example, took 5 to 10 seconds to appear in its search when we tried it. So let `check` keep looking for a while:
+If a search finds nothing, that proves nothing either. New issues on GitHub, for example, took 5 to 10 seconds to appear in its search when we tried it. And GitHub's hosted MCP server searches by meaning, not for exact text: it returned 14 similar issues, but never the one with the key.
+
+So if there is a tool that lists the newest things, prefer that to a search. Either way, let `check` keep looking for a while:
 
 ```toml
 [open_issue.check]
-tool = "search_issues"
-arguments = { query = "key" }
-constants = { owner = "me", repo = "shop" }
-found = "items"
+tool = "list_issues"
+constants = { owner = "me", repo = "shop", orderBy = "CREATED_AT", direction = "DESC", perPage = 20 }
+found = "issues"
 contains_key = true
 keep_looking = 30  # seconds
 ```
 
-It asks again after 1 second, then 2, then 4, and so on, because some services only allow a few searches a minute. If it still finds nothing, Intent stops for a person. Only add `empty = "not-done"` if all of this is true, because Intent then does the step again:
+It asks again after 1 second, then 2, then 4, and so on, because some services only allow a few requests a minute. If it still finds nothing, Intent stops for a person. Only add `empty = "not-done"` if all of this is true, because Intent then does the step again:
 
 - The tool finds new things at once, or always within the time of `keep_looking`.
-- It searches inside texts, or `check` gives it exactly the same text as the step.
+- It looks for exactly the text that `check` gives it, also inside longer texts, and not for something similar.
 - Stopping the server also stops the work, or the work is always over within the time of `keep_looking`. Many servers only pass a request on to a website, which may still carry it out.
 
 If a tool takes neither a reference nor a text, there is no safe way to look, and a person has to settle a lost answer.
