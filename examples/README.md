@@ -223,7 +223,7 @@ If the key is there, the step was done. If not, that proves nothing, because `gi
 
 To search for the key with a tool, use `found` and `contains_key` together. Searches often return things that are only similar, and without `contains_key`, a single one of those would count as done.
 
-If a search finds nothing, that proves nothing either. New issues on GitHub, for example, took 5 to 10 seconds to appear in its search when we tried it. And GitHub's hosted MCP server searches by meaning, not for exact text: it returned 14 similar issues, but never the one with the key.
+If a search finds nothing, that proves nothing either. New issues on GitHub, for example, took 5 to 10 seconds to appear in its search when we tried it. And GitHub's hosted MCP server searches by meaning, not for exact text: in two of three tries, it returned only similar issues, and not the one with the key.
 
 So if there is a tool that lists the newest things, prefer that to a search. Either way, let `check` keep looking for a while:
 
