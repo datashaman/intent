@@ -1,4 +1,5 @@
-"""Handlers that call a tool of an MCP server. docs/design-mcp-tools.md explains the choices made here."""
+"""Handlers that call a tool of an MCP server. docs/design-mcp-tools.md and docs/design-mcp-web.md explain the choices
+made here."""
 
 from __future__ import annotations
 
@@ -9,14 +10,14 @@ import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from .effects import NotDone, Step, Unclear
 from .language import Domain, DomainError, require
-from .mcp import NoAnswer, NotCalled, Server, ToolError, returned, text
+from .mcp import NoAnswer, NotCalled, ToolError, returned, text
 from .processes import with_output
 from .runtime import Outcome, Values
+from .servers import Address, Program
 
 SAID_LIMIT = 1000  # characters kept of what a tool says about an error
 FIRST_WAIT, LONGEST_WAIT = 1.0, 15.0  # seconds between two looks. Some services only allow a few a minute
@@ -27,11 +28,15 @@ class NotYet(Unclear):
     """A lookup could not tell, but a later one may."""
 
 
+class NotReached(NotDone):
+    """The tool was not called, because of something that may pass, such as a broken connection."""
+
+
 @dataclass(frozen=True)
 class Tool:
     """A call to make: which tool, and where its arguments come from and its results go."""
 
-    server: tuple[str, ...]
+    server: Program | Address
     name: str
     arguments: dict[str, Any]  # argument -> where its value comes from, see `fill`
     constants: dict[str, Any]
@@ -154,10 +159,9 @@ def look_up(answer: Any, place: str) -> Any:
 
 @dataclass(frozen=True)
 class CallTool:
-    """Does a step, or checks one: starts the server, calls the tool, and says what its answer means."""
+    """Does a step, or checks one: gets to the server, calls the tool, and says what its answer means."""
 
     tool: Tool
-    directory: Path
     timeout: float
     failure: Outcome = Outcome.UNKNOWN  # what an error from the tool means
     check: Tool | None = None  # a check on the same server, looked over now and not when it is suddenly needed
@@ -174,8 +178,7 @@ class CallTool:
         with tempfile.TemporaryFile() as output:
             called_at = 0
             try:
-                options = {"timeout": self.timeout, "pass_fds": [step.lock_fd], "stderr": output}
-                with Server(self.tool.server, self.directory, **options) as server:
+                with self.tool.server.open(self.timeout, step.lock_fd, output) as server:
                     tools = server.tools()
                     for tool in (self.tool, self.check):
                         if tool and (problem := tool.problem(tools)):
@@ -184,7 +187,8 @@ class CallTool:
                     called_at = os.fstat(output.fileno()).st_size
                     return server.call(self.tool.name, arguments)
             except NotCalled as exc:
-                raise NotDone(with_output(str(exc), output)) from None
+                error = NotReached if self.tool.server.passes else NotDone
+                raise error(with_output(str(exc), output)) from None
             except ToolError as exc:
                 error = NotDone if self.failure is Outcome.NOT_DONE else Unclear
                 raise error(f"{self.tool.name} failed: {str(exc)[:SAID_LIMIT]}") from None
@@ -231,6 +235,8 @@ class LookUp:
         tool = self.lookup.tool
         try:
             result = self.lookup.call(step)
+        except NotReached as exc:
+            raise NotYet(str(exc)) from None
         except NotDone as exc:  # the lookup was not done, which says nothing about the step
             raise Unclear(str(exc)) from None
         except Unclear as exc:  # the tool failed, perhaps because it was asked too often
@@ -257,7 +263,7 @@ class LookUp:
         return tool.values_from(answer) or Outcome.DONE
 
 
-def tool_from(settings: dict[str, Any], server: tuple[str, ...], hints: dict[str, str]) -> Tool:
+def tool_from(settings: dict[str, Any], server: Program | Address, hints: dict[str, str]) -> Tool:
     """Read the settings of a call. Anything not about the call itself was dealt with before."""
     name = settings.get("tool")
     require(type(name) is str and name, "tool must be the name of a tool")

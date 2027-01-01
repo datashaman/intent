@@ -13,6 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
+from socketserver import TCPServer
 
 from mcp_server import QUIRKS, reply_to, result
 
@@ -30,6 +31,7 @@ ROUTE = {
 CONFUSED = {"name": "confused", "inputSchema": {"properties": {"x": {"type": "number", "x-mcp-header": "X"}}}}
 STATUSES = {"status-204": 204, "status-400": 400, "status-401": 401, "status-429": 429, "status-503": 503}
 answers = Queue()  # to what an old server asks
+trouble = []  # what to answer to the next requests instead
 log = threading.Lock()
 
 
@@ -57,6 +59,8 @@ class Handler(BaseHTTPRequestHandler):
         self.note(method, message)
         if "moved" in QUIRKS or params.get("name") == "moved":
             return self.answer(307, location="http://127.0.0.1:1/elsewhere?secret=1")
+        if trouble and (status := trouble.pop()):
+            return self.answer(status, b"try later", "text/plain")
         if "busy" in QUIRKS:
             return self.answer(503, b"try later", "text/plain")
         if "login" in QUIRKS and self.headers["Authorization"] != f"Bearer {TOKEN}":
@@ -80,6 +84,11 @@ class Handler(BaseHTTPRequestHandler):
         if method == "tools/call" and self.misbehave(name, message):
             return None
         reply = reply_to(message, ready)
+        if method == "tools/call" and params["arguments"].get("then") in ("hang up", "trouble"):
+            if params["arguments"]["then"] == "trouble":
+                trouble.extend([429, None, 503])  # from the last to the first
+            self.close_connection = True
+            return None
         if method == "tools/list" and "real" not in QUIRKS and "old" not in QUIRKS and "pages" not in QUIRKS:
             reply["result"]["tools"] = [*reply["result"]["tools"], ROUTE, CONFUSED]
         status = 400 if method != "tools/call" and "error" in reply else 200
@@ -223,6 +232,10 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+
+    def server_bind(self):
+        TCPServer.server_bind(self)  # HTTPServer also looks up its own name, which takes 35 seconds on some Macs
+        self.server_port = self.server_address[1]
 
     def handle_error(self, *_):
         pass  # clients that hang up are what this is for

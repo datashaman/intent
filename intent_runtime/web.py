@@ -42,12 +42,13 @@ class Refused(NoAnswer):
 class WebServer(Client):
     """An MCP server on the web. Use it in a ``with`` statement, like ``mcp.Server``.
 
-    ``timeout`` is in seconds, for everything from the first connection to the last answer. Raises ValueError if
-    the address or the token can't be used.
+    ``timeout`` is in seconds, for everything from the first connection to the last answer, or from ``since`` (a time
+    from ``time.monotonic``) if something else came before it. Raises ValueError if the address or the token can't
+    be used.
     """
 
-    def __init__(self, url: str, token: str | None = None, timeout: float | None = None):
-        self.address, self.token, self.timeout = address(url), token, timeout
+    def __init__(self, url: str, token: str | None = None, timeout: float | None = None, since: float | None = None):
+        self.address, self.token, self.timeout, self.since = address(url), token, timeout, since
         if token is not None and not re.fullmatch(r"[!-~]+", token):
             raise ValueError("the token is empty, or has characters in it that can't be sent")
         self.host = self.address.hostname
@@ -57,7 +58,8 @@ class WebServer(Client):
         self.mirrored: dict[str, dict[str, tuple[str, ...]]] = {}
 
     def __enter__(self) -> WebServer:
-        self.deadline = None if self.timeout is None else time.monotonic() + self.timeout
+        since = time.monotonic() if self.since is None else self.since
+        self.deadline = None if self.timeout is None else since + self.timeout
         with self._without_token():
             try:
                 self._connect()

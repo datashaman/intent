@@ -569,7 +569,7 @@ Commands run in the directory of the handlers file. They get a JSON object on st
 
 #### 9.4.2 MCP tools
 
-*New in v0.6.* Instead of `command`, a table can have `server`: a handler that calls a tool of an [MCP](https://modelcontextprotocol.io) server. Only servers that Intent starts itself are supported, with protocol version 2026-07-28, or 2024-11-05 up to 2025-11-25.
+*New in v0.6.* Instead of `command`, a table can have `server` or `url`: a handler that calls a tool of an [MCP](https://modelcontextprotocol.io) server. Intent starts the server itself, or connects to one [on the web](#servers-on-the-web). It supports protocol version 2026-07-28, and the older ones from 2024-11-05 (on the web, from 2025-03-26) up to 2025-11-25.
 
 ```toml
 [ship]
@@ -588,7 +588,9 @@ returns = { "order.tracking" = "shipments.0.number" }
 
 | Setting | Meaning |
 |---|---|
-| `server` | Required. The program and its arguments, as for `command`. It is started for each call, and stopped after it |
+| `server` | Required, unless there is a `url`. The program and its arguments, as for `command`. It is started for each call, and stopped after it |
+| `url` | The address of a server on the web, instead of `server`. *New since v0.8* |
+| `token` | Only with `url`. A command that prints an access token for that server. *New since v0.8* |
 | `tool` | Required. The name of the tool |
 | `arguments` | For each argument, where its value comes from: `key`, or `alias.field` for a record the action is bound to, including `alias.id`. A null is sent as null. Values can also be combined, see below |
 | `constants` | Arguments with a fixed value |
@@ -598,7 +600,7 @@ returns = { "order.tracking" = "shipments.0.number" }
 | `empty` | Only in a `check` with `found`. What an empty list means: `"unknown"` (default), or `"not-done"` if the tool always finds new things at once. *New in v0.7; until v0.7.1, the default was `"not-done"`* |
 | `keep_looking` | Only in a `check`. For how many seconds to ask again while the step can't be found; by default, it asks once. *New in v0.8* |
 
-`timeout`, `failure`, `check`, `idempotent`, `read_only` and `retries` are as in §9.4.1. The timeout covers everything from starting the server. `check` is a command, or a table with the settings above; its `server` may be left out if the step has one. A command can also have such a table as its `check`.
+`timeout`, `failure`, `check`, `idempotent`, `read_only` and `retries` are as in §9.4.1. The timeout covers everything from starting the server, or its token command. `check` is a command, or a table with the settings above. If it has no `server`, `url` or `token` of its own, it uses those of the step. A command can also have such a table as its `check`.
 
 **Combined values** (*new in v0.7*). An argument can also be:
 
@@ -625,7 +627,7 @@ A `check` on the same server is examined at the same time, and MUST NOT be descr
 |---|---|
 | sends a result | done |
 | sends an error, or a result with `isError` | as `failure` says |
-| asks for more input, sends something else, stops, or takes too long | unknown |
+| asks for more input, sends something else, stops, breaks the connection, or takes too long | unknown |
 
 If the server stops or takes too long, the recorded error ends with what it printed on standard error: all of it if the tool was not called, and otherwise only what it printed since the call.
 
@@ -635,7 +637,42 @@ A `check` with `contains_key` and without `found` answers done if the key is any
 
 With `keep_looking`, the tool is called again if `found` is an empty list, if the key is not in the answer or in any item, or if the tool gave an error or no clear answer. There is a pause of 1 second before the second call, and each pause is twice as long as the one before, up to 15 seconds. The last call is at the end of the given time. Only then does an empty list mean what `empty` says. Anything else ends the search at once: a step that was found, and answers that asking again can't change, such as several items or a mistake in the settings.
 
-After the call the server's input is closed. If it does not stop within 2 seconds, it is stopped like a command, with its children.
+After the call, the input of a server that Intent started is closed. If it does not stop within 2 seconds, it is stopped like a command, with its children.
+
+##### Servers on the web
+
+*New since v0.8.* With `url`, Intent connects to a server that is already running, over MCP's Streamable HTTP:
+
+```toml
+[ship]
+url = "https://courier.example.com/mcp"
+token = ["printenv", "COURIER_TOKEN"]
+tool = "create_shipment"
+arguments = { reference = "key", sku = "order.sku" }
+
+[ship.check]
+tool = "find_shipments"
+arguments = { reference = "key" }
+found = "shipments"
+empty = "not-done"
+keep_looking = 30
+```
+
+**Intent can't stop such a server.** After it hangs up, or is interrupted or killed itself, the server may still do the step, and the lock on the database does not show that. So:
+
+- `empty = "not-done"` in the `check` of a step with a `url` MUST have `keep_looking` as well, wherever the check looks. It has to be longer than the server may still be working on the step.
+- A `check` that is a command MUST NOT answer `not-done` while the server may still be working. Intent can't verify this.
+- `idempotent = true` has to hold even if the first call is still running when the second one arrives.
+
+**The address** MUST start with `https://`, unless it is on this computer (`localhost` or a loopback address), and can't contain a user name or password. The server needs a certificate that Python trusts. Redirects are not followed, and proxies are not supported. Only the scheme, host and port are recorded with an attempt, not the rest of the address.
+
+**The token** is what `token` prints on standard output, without the space around it. The command runs before each call, in the directory of the handlers file, and without input or the lock. If it fails or takes too long, or the server does not accept the token, the step is not done. A token is only sent to the address in the same table, and a `check` with a `url` of its own needs its own `token`. Intent does not record or show the token, and replaces it if the server repeats it in an error. What a failing command prints on standard error is recorded.
+
+**Until the call is sent**, anything that goes wrong means that the step is not done. **After that**, only a result or an error from the server tells. Any HTTP status other than 200 in answer to the call leaves the outcome unknown, including 401 and 429. Nothing is sent twice.
+
+With `keep_looking`, a `check` with a `url` also looks again if its server can't be reached or used, because what lost the answer to the step may do the same to the first looks. At the end of the time, that settles nothing.
+
+##### Drafts
 
 `intent mcp-tools SERVER...` starts a server in the current directory and prints a draft of a handlers file with all its tools. It calls none of them and opens no database. The draft is entirely commented out, whatever the server says. Arguments in it have an empty source, which is not valid until it is filled in.
 
@@ -722,5 +759,5 @@ Out of scope for v0.8 (see also the [README](README.md#limits)): entity creation
 | §9.3 | `test_journal_restart_resumes_and_idempotent_objective` |
 | §9.4 | `tests/test_effects.py`; `CrashTests` kills the process before every database statement and around every real step |
 | §9.4.1 | `tests/test_commands.py` |
-| §9.4.2 | `tests/test_tools.py`, `tests/test_mcp.py` for the protocol, and `tests/test_drafts.py` for `intent mcp-tools` |
+| §9.4.2 | `tests/test_tools.py` and `tests/test_servers.py`, `tests/test_mcp.py` and `tests/test_web.py` for the protocol, and `tests/test_drafts.py` for `intent mcp-tools` |
 | §9.5 | `AnalysisTests` (one test per classification, plus `test_every_reported_dead_end_is_real`) |

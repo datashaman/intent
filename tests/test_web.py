@@ -20,11 +20,11 @@ SERVER = Path(__file__).resolve().parent / "web_server.py"
 TOKEN = "s3cret-token"
 
 
-class WebCase(unittest.TestCase):
+class WebServers(unittest.TestCase):
+    """Starts pretend servers, which work in ``self.directory``."""
+
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.directory = Path(directory.name)
+        super().setUp()
         # Python only prints what goes wrong while it cleans up something that we did not close.
         left_open = []
         hook = mock.patch.object(sys, "unraisablehook", lambda problem: left_open.append(problem.exc_value))
@@ -44,16 +44,24 @@ class WebCase(unittest.TestCase):
             finally:
                 process.kill()
 
-    def hurry(self, server):
-        """Let the time limit of a server come soon, now that we are connected."""
-        server.deadline = time.monotonic() + 0.5
-
     def received(self):
         """What reached the server since the last time we looked."""
         path = self.directory / "received"
         lines = path.read_text().splitlines() if path.exists() else []
         path.unlink(missing_ok=True)
         return [json.loads(line) for line in lines]
+
+
+class WebCase(WebServers):
+    def setUp(self):
+        super().setUp()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def hurry(self, server):
+        """Let the time limit of a server come soon, now that we are connected."""
+        server.deadline = time.monotonic() + 0.5
 
     def methods(self):
         return [request["method"] for request in self.received()]

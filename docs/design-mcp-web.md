@@ -1,6 +1,6 @@
 # Design: MCP servers over the web
 
-**Status:** accepted, with all recommendations in [§8](#8-decisions). The first stage in [§9](#9-building-and-testing-it) is built, and can't be used from a handlers file yet.
+**Status:** accepted, with all recommendations in [§8](#8-decisions). The first two stages in [§9](#9-building-and-testing-it) are built. `intent mcp-tools` can't use an address yet.
 
 This builds on [MCP tools as handlers](design-mcp-tools.md) and [combining values in MCP arguments](design-combined-arguments.md).
 
@@ -41,7 +41,7 @@ keep_looking = 30
 
 - **`url`** replaces `server`. Everything else stays the same, including `contains_key` and `keep_looking`.
 - **`token`** is a command that prints an access token. It is optional, and explained in §3.
-- A `check` uses the step's `url` and `token`, unless it has its own `url` or `server`.
+- A `check` uses the step's `url` and `token`, unless it has its own `url` or `server`. Then it also needs its own `token`, because one server's token must not go to another.
 
 ## 3. Logging in
 
@@ -84,6 +84,8 @@ Two things Intent can't verify, so the documentation has to say them:
 - **A `check` that is a command** must not answer "not-done" too early either.
 - **`idempotent = true`** has to be true even if the first call is still running when the second one arrives.
 
+*Added while building the handlers:* whatever lost the answer, such as a broken connection, often makes the first looks fail too. So with `keep_looking`, a `check` over the web also looks again if it can't reach the server.
+
 ## 6. The client
 
 I recommend extending Intent's own client again, with Python's standard library. A trial version that called the server above was about ten lines, without proper error handling. I'd guess 200 lines in the end, but my last guess was 150 and it became almost 300.
@@ -105,6 +107,7 @@ intent mcp-tools https://api.githubcopilot.com/mcp/ gh auth token
 
 - **The server does the step long after Intent hung up**, later than `keep_looking`. With `empty = "not-done"`, it is then done twice. Only a service that recognises a repeated reference protects against that completely.
 - **The token can often do more than the step needs.** `gh auth token`, for example, can reach all your repositories. A token for one repository is safer.
+- **An address can have a secret in it**, and some services work that way. Intent only records which server it was, but the handlers file has the whole address.
 - **The service sees what you send it**, including the values of your records and the key.
 - **Company networks** that need a proxy are not supported at first.
 
@@ -119,7 +122,7 @@ intent mcp-tools https://api.githubcopilot.com/mcp/ gh auth token
 ## 9. Building and testing it
 
 1. **The client** (built), tested against a misbehaving pretend server that hangs up, answers halfway, redirects, and sends streams in pieces.
-2. **Handlers:** `url`, `token`, and the rule in §5. The test from §1 becomes permanent.
+2. **Handlers** (built): `url`, `token`, and the rule in §5. The test from §1 is now permanent, and shows that one order gets two parcels without the rule.
 3. **Help and a trial:** `intent mcp-tools` with an address, the documentation, and the lost-answer cases on a real hosted server.
 
 For that trial I'd use GitHub's hosted server and the test repository. It means sending an access token to `api.githubcopilot.com`, so I'll ask first. So far I have only asked that server what it needs, without logging in.

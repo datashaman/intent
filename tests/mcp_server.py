@@ -43,6 +43,9 @@ def book(reference, what, then="answer", **names):
         Path("busy").touch()
         while not Path("go").exists():
             time.sleep(0.01)
+    if then == "overdue":  # only after somebody looked for it twice
+        while not Path("asked").exists() or len(Path("asked").read_text().splitlines()) < 2:
+            time.sleep(0.01)
     if then == "hide" and os.fork() == 0:  # a child that gets away, and does the step later
         os.setsid()
         time.sleep(6)

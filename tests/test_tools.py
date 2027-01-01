@@ -26,6 +26,7 @@ class ToolsTestCase(EffectsTestCase):
     """Runs steps with tools of the pretend server, which writes what it really did in the ledger."""
 
     RETURNS = {}
+    at_once = AT_ONCE  # for a check
 
     def setUp(self):
         super().setUp()
@@ -33,12 +34,14 @@ class ToolsTestCase(EffectsTestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
+    def server(self, *quirks):
+        return f"server = {json.dumps([sys.executable, str(SERVER), 'real', *quirks])}"
+
     def settings(self, name, *quirks, then="answer", extra="", check=None, returns=None):
-        argv = [sys.executable, str(SERVER), "real", *quirks]
         stock = ', stock = "stock.id"' if name == "reserve" else ""
         lines = [
             f"[{name}]",
-            f"server = {json.dumps(argv)}",
+            self.server(*quirks),
             'tool = "book"',
             f'arguments = {{ reference = "key", order = "order.id"{stock} }}',
             f'constants = {{ what = "{name}", then = "{then}" }}',
@@ -59,7 +62,7 @@ class ToolsTestCase(EffectsTestCase):
         """Handlers that misbehave as asked when reserving, and not after that."""
         file = self.directory / "handlers.toml"
         tables = [self.settings("reserve", *args, check=check, **options)]
-        tables += [self.settings(name, check=None if check is None else AT_ONCE) for name in ("pack", "ship")]
+        tables += [self.settings(name, check=None if check is None else self.at_once) for name in ("pack", "ship")]
         file.write_text("".join(tables))
         return load_handlers(file, self.domain)
 
@@ -416,7 +419,7 @@ class ToolTests(ToolsTestCase):
 
     def test_mistakes_in_the_handlers_file(self):
         for old, new, says in (
-            ("[reserve]", '[reserve]\ncommand = ["x"]', "a command or a server, not both"),
+            ("[reserve]", '[reserve]\ncommand = ["x"]', "can only have one of these: command, server"),
             ("server = ", "servr = ", "needs a command, a server"),
             ("server = [", "server = [3, ", "server must be a list of strings"),
             ("tool = ", "tol = ", "unknown settings: tol"),
@@ -478,7 +481,7 @@ class ToolTests(ToolsTestCase):
                 self.load(check="")
         file = self.directory / "handlers.toml"
         file.write_text('[reserve]\ncommand = ["x"]\ncheck = { tool = "search", found = "." }')
-        with self.assertRaisesRegex(DomainError, "check: needs a server"):
+        with self.assertRaisesRegex(DomainError, "check: needs a server or a url"):
             load_handlers(file)
 
 
@@ -553,7 +556,7 @@ class ToolCrashTests(ToolsTestCase, test_effects.CrashTests):
     """Kill Intent before database statements and around calls, as for other handlers, but not at every point."""
 
     def modes(self):
-        return {"check": self.load(check=AT_ONCE)}
+        return {"check": self.load(check=self.at_once)}
 
     def fresh_world(self, name):
         self.directory = self.directory / name
