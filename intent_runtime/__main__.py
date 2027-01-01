@@ -88,6 +88,7 @@ def main() -> int:
                     "at_revision": revision,
                     "objective": args.objective,
                     "states_examined": proposed.states_examined,
+                    "reduced": proposed.reduced,
                     "plan": [str(a) for a in proposed.actions],
                 }
             elif args.command == "run":

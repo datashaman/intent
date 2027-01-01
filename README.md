@@ -88,23 +88,22 @@ python -m intent_runtime --spec examples/rostering.intent --db roster.db analyse
 
 The planner produces a valid roster in which everyone gets at least one shift. `analyse` classifies the objective as **constrained**: of 940 reachable states, 376 are dead, and 596 legal assignments lead into them. No first move is fatal; the traps appear from the second assignment on. A naive executor that always takes the first legal assignment fills five shifts and then gets stuck: it put both seniors on days 1 and 2, which uses up their contracts, so nobody is left for the night of day 3.
 
-### Where it stops scaling
+### Scaling
 
-The same rules with slightly bigger rosters, using plain breadth-first search (times from one laptop, indicative only):
+Rostering only ever fills empty fields, so every complete roster takes the same number of steps. The planner detects such domains ([SPEC.md §9.1.1](SPEC.md#911-fill-domains)) and fills shifts in one fixed order, depth-first, instead of trying every order. Times are from one machine and indicative only:
 
-| Roster | Plan: states explored | Time |
+| Roster | Full search | Reduced search |
 |---|---:|---:|
-| 2 days, 4 shifts, 3 workers | 77 | < 0.1 s |
-| 3 days, 6 shifts, 4 workers | 1,648 | 2.6 s |
-| 4 days, 8 shifts, 4 workers | 19,506 | 54 s |
-| 4 days, 8 shifts, 5 workers | over 20,000 (limit hit) | 109 s |
+| 3 days, 6 shifts, 4 workers | 1,648 states, 2.5 s | 7 states, < 0.1 s |
+| 4 days, 8 shifts, 4 workers | 19,506 states, 53 s | 9 states, < 0.1 s |
+| 7 days, 14 shifts, 10 workers | not attempted | 15 states, 0.1 s |
+| 14 days, 28 shifts, 12 workers | not attempted | 29 states, 0.4 s |
 
-Two things compound:
+These rosters needed no backtracking; harder ones can take exponentially longer. Three things still scale badly:
 
-- **Orderings.** Assignments are independent of one another, but the search treats every subset of filled shifts as a separate state, and there are exponentially many subsets.
-- **Cost per state.** Each state costs about 2.7 ms: invariants with nested quantifiers are re-evaluated over the whole state, and every state is copied and serialised.
-
-A realistic week (21 shifts, 10 staff) is far out of reach. So for domains like this, planner scaling, not external effects, is the first limit Intent hits.
+- **Impossible rosters.** Proving there is no plan needs the full search. With too few senior shifts available, 4 days and 4 workers took 2,847 states and 6 s, and 5 workers hit the 10,000-state limit.
+- **Other domains**, such as fulfilment, which don't only fill empty fields.
+- **`analyse`**, which always explores the whole state graph.
 
 ## Language
 
@@ -185,7 +184,7 @@ The expression interpreter uses a restricted Python AST for parsing and manually
 2. Validate entity schemas, references and invariants.
 3. Bind capabilities to existing entity instances.
 4. Simulate their preconditions and effects; reject illegal successors.
-5. Breadth-first search the legal state graph until the objective holds.
+5. Search the legal state graph until the objective holds: breadth-first, or a reduced depth-first search where every plan has the same length.
 6. Revalidate and commit each selected transition using a revision check.
 7. Atomically persist state and the corresponding event in SQLite.
 8. Evaluate the persisted state. On restart or revision conflict, plan again from current state.
@@ -210,4 +209,4 @@ This is a small-state research prototype, not a production workflow engine.
 - No LLM integration; the eventual role of an LLM would be proposing objectives/plans or translating user intent, not executing unchecked transitions.
 - No general simulation of concurrent, irreversible or nondeterministic effects. A production capability contract would separate predicted effects from observed effects and introduce explicit compensation and idempotency.
 
-The rostering example shows that plain breadth-first search is the first bottleneck for a nontrivial domain. Useful next steps are search that skips redundant orderings of independent actions (partial-order reduction), cheaper evaluation of invariants, and then externally executable capabilities, preserving the contract/verification boundary throughout.
+Useful next steps are faster search for the cases above, for example by handing it to an existing solver while this runtime keeps checking every step, and then externally executable capabilities, preserving the contract/verification boundary throughout.

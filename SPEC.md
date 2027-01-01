@@ -391,12 +391,28 @@ An action is **legal** in `S` if these steps complete without raising.
 `plan(S, objective, max_states)` returns the shortest sequence of legal actions from `S` to a state where the objective is `true`.
 
 - `S` is validated first.
-- Search is **breadth-first**. States are deduplicated by canonical JSON (sorted keys, no insignificant whitespace).
+- Search is **breadth-first**, except in fill domains ([§9.1.1](#911-fill-domains)). States are deduplicated by canonical JSON (sorted keys, no insignificant whitespace).
 - From each state, candidate actions are enumerated in capability **declaration order**, then over the Cartesian product of **sorted** record IDs for the parameters in declaration order. Candidates that raise `Rejected` are skipped.
 - A `DomainError` that is not a `Rejected` **aborts** planning. For a parsed specification and a valid start state this cannot happen ([§7.3](#73-type-errors)).
-- The objective is tested when a state is taken off the queue. If `S` already satisfies it, the plan is empty.
-- Plans are optimal in **number of actions** only. Among equally short plans, the one found first in enumeration order is returned, so planning is deterministic.
-- `max_states` (default 10 000) bounds the number of states taken off the queue. Reaching it raises `SearchLimit`, which does **not** mean no plan exists. Emptying the queue raises `NoPlan`, which means no plan exists.
+- The objective is tested when a state is taken off the queue (or stack). If `S` already satisfies it, the plan is empty.
+- Plans are optimal in **number of actions** only. Among equally short plans, the one found first is returned. Enumeration order is fixed, so planning is deterministic.
+- `max_states` (default 10 000) bounds the number of states examined by each search. Reaching it raises `SearchLimit`, which does **not** mean no plan exists. Exhausting the full search raises `NoPlan`, which means no plan exists.
+
+#### 9.1.1 Fill domains
+
+Some objectives only ask for empty fields to be filled. For these the planner uses a much smaller search. It applies when **all** of the following hold:
+
+- the objective is `forall x in E: x.f != null`, or several of these joined by `and`;
+- every capability in the domain has exactly one effect, `set p.f = expr`, whose target is one of those fields and whose expression is statically non-null;
+- each of those capabilities has the clause `requires p.f == null` for its own target.
+
+Each goal field then goes from null to a value exactly once, so every plan from a given state has the same length: the number of goal fields still null. Any plan is therefore a shortest plan.
+
+The reduced search is **depth-first**. At each state it considers only the actions that fill the first null goal field, ordered by entity, field and record ID. Every step is still a full transition check ([§8](#8-transitions)).
+
+Preconditions and invariants can make fills depend on each other, so the fixed order may miss a plan. If the reduced search finds none, the full breadth-first search runs, and only that search can raise `NoPlan`. The reduced search never examines more states than the full search would, so reaching `max_states` in it raises `SearchLimit` directly.
+
+`reduce=False` disables the reduced search. It can change which of several equally short plans is returned, but not whether one is found or how long it is, unless the full search would have hit `max_states`.
 
 ### 9.2 Journal
 
@@ -444,7 +460,7 @@ Classification, checked in this order:
 | `free` | no dead ends, at least one decision point | several orders work and none fails: a dependency graph would do |
 | `forced` | no dead ends, no decision points | exactly one legal action at each step: the objective is a script |
 
-The result also contains the number of explored and live states, the number of decision points, every dead-end action, and the shortest plan, which is identical to `plan(S, objective)`. For a `forced` objective, that plan is the script.
+The result also contains the number of explored and live states, the number of decision points, every dead-end action, and the shortest plan, which is identical to `plan(S, objective, reduce=False)`. Analysis never uses the reduced search of [§9.1.1](#911-fill-domains). For a `forced` objective, that plan is the script.
 
 Classification depends on the start state as well as the specification. The same domain can be `forced` from one state and `free` from another, for example when a second article is approved.
 
@@ -489,6 +505,7 @@ Out of scope for v0.1 (see the README's "What this does not validate"): entity c
 | §7.4 | `test_quantifiers_over_no_records` |
 | §8 | `test_illegal_actions_never_mutate_input`, `test_invariant_independently_blocks_bad_capability`, `test_aliased_parameters_cannot_write_same_field` |
 | §9.1 | `test_planner_avoids_greedy_dead_end`, `test_legal_but_bad_decision_is_unsatisfiable`, `test_search_limit_is_not_impossibility` |
+| §9.1.1 | `ReducedSearchTests` |
 | §9.2 | `test_stale_revision_and_failed_transition_have_no_events`, `test_changed_spec_cannot_reuse_old_database` |
 | §9.3 | `test_journal_restart_resumes_and_idempotent_objective` |
 | §9.4 | `AnalysisTests` (one test per classification, plus `test_every_reported_dead_end_is_real`) |

@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import itertools
 import json
 import sqlite3
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from .language import Domain, DomainError, Rejected, State, boolean, evaluate, integer, require
+from .language import (
+    Checker,
+    Domain,
+    DomainError,
+    Rejected,
+    State,
+    boolean,
+    evaluate,
+    facts,
+    integer,
+    is_null,
+    require,
+)
 
 
 @dataclass(frozen=True)
@@ -28,10 +41,13 @@ class Action:
 class Plan:
     actions: tuple[Action, ...]
     states_examined: int
+    reduced: bool = False  # found by the fill-order reduced search (see fill_order)
 
 
 class NoPlan(DomainError):
     """No legal plan exists within the explored state graph."""
+
+    states_examined = 0
 
 
 class SearchLimit(DomainError):
@@ -128,21 +144,123 @@ def evaluations(domain: Domain, state: State) -> dict[str, bool]:
     return {name: boolean(evaluate(expr, domain, state)) for name, expr in domain.evaluations.items()}
 
 
-def plan(domain: Domain, start: State, objective: str, max_states: int = 10000) -> Plan:
-    """Breadth-first search: shortest action count; each edge is a legal transition."""
+Fill = tuple[str, str]  # (entity, field) that the objective requires to be non-null
+
+
+def is_null_check(node: ast.expr, negated: bool) -> ast.Attribute | None:
+    """The ``alias.field`` in ``alias.field == null`` (or ``!= null`` when negated), else None."""
+    wanted = ast.NotEq if negated else ast.Eq
+    if not (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], wanted)):
+        return None
+    left, right = node.left, node.comparators[0]
+    subject = right if is_null(left) else left if is_null(right) else None
+    return subject if isinstance(subject, ast.Attribute) else None
+
+
+def goal_fills(node: ast.expr) -> set[Fill] | None:
+    """Fields required by ``forall x in E: x.f != null`` (possibly several, joined by ``and``)."""
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        parts = [goal_fills(value) for value in node.values]
+        return None if None in parts else set().union(*parts)
+    if isinstance(node, ast.Call) and node.func.id == "forall":
+        alias, entity = node.args[0].left.id, node.args[0].comparators[0].id
+        subject = is_null_check(node.args[1], negated=True)
+        if subject is not None and subject.value.id == alias:
+            return {(entity, subject.attr)}
+    return None
+
+
+def fill_order(domain: Domain, objective: str) -> dict[Fill, list[tuple[str, str]]] | None:
+    """If the objective and every capability form a *fill domain*, return, for each goal field, the
+    capabilities that fill it and the parameter they fill it through. Otherwise None.
+
+    A fill domain is one where the objective only asks for fields to be non-null, and every capability
+    makes exactly one assignment, ``set p.f = <non-null expression>``, to one of those fields, guarded by
+    ``requires p.f == null``. Fields then go from null to a value exactly once, so every plan from a state
+    has the same length (the number of goal fields still null), and any plan the planner finds is shortest.
+    """
+    fills = goal_fills(domain.objectives[objective])
+    if not fills:
+        return None
+    fillers: dict[Fill, list[tuple[str, str]]] = {fill: [] for fill in fills}
+    checker = Checker(domain)
+    for cap in domain.capabilities.values():
+        if len(cap.effects) != 1 or cap.effects[0].operator != "=":
+            return None
+        effect = cap.effects[0]
+        alias, name = effect.target.split(".")
+        fill = (cap.parameters[alias], name)
+        guarded = any(
+            (subject := is_null_check(node, negated=False)) is not None
+            and (subject.value.id, subject.attr) == (alias, name)
+            for node in cap.requires
+        )
+        known = frozenset().union(*(facts(node, True) for node in cap.requires))
+        value = checker.type(effect.expression, cap.parameters, known)
+        if fill not in fills or not guarded or value.nullable or value.kind == "null":
+            return None
+        fillers[fill].append((cap.name, alias))
+    return fillers
+
+
+def filling_actions(domain: Domain, state: State, fillers: dict[Fill, list[tuple[str, str]]]):
+    """Actions that fill the first null goal field, in a fixed order: the reduced successor set."""
+    for entity, name in sorted(fillers):
+        for entity_id in sorted(state[entity]):
+            if state[entity][entity_id][name] is not None:
+                continue
+            for cap_name, alias in fillers[(entity, name)]:
+                cap = domain.capabilities[cap_name]
+                choices = [[entity_id] if a == alias else sorted(state[e]) for a, e in cap.parameters.items()]
+                for ids in itertools.product(*choices):
+                    yield Action(cap_name, tuple(zip(cap.parameters, ids, strict=True)))
+            return
+
+
+def plan(domain: Domain, start: State, objective: str, max_states: int = 10000, reduce: bool = True) -> Plan:
+    """Shortest legal plan. Every step is a checked, legal transition.
+
+    In a fill domain (see fill_order) goal fields are first tried in one fixed order, depth-first, instead
+    of in every interleaving. Fills can still depend on each other through preconditions and invariants, so
+    that search may miss plans: if it finds none, the full breadth-first search decides. Hitting the limit
+    is final, because the reduced search never examines more states than the full one: it visits a subset
+    of the incomplete states, and breadth-first visits all of those before any complete state.
+    """
     require(max_states > 0, "Search limit must be positive")
+    require(objective in domain.objectives, f"Unknown objective: {objective}")
     validate_state(domain, start)
-    queue = deque([(start, ())])
+    examined = 0
+    fillers = fill_order(domain, objective) if reduce else None
+    if fillers is not None:
+
+        def fills(state: State):
+            return filling_actions(domain, state, fillers)
+
+        try:
+            found = search(domain, start, objective, max_states, fills, depth_first=True)
+            return replace(found, reduced=True)
+        except NoPlan as exc:
+            examined = exc.states_examined
+    found = search(domain, start, objective, max_states, lambda state: actions(domain, state))
+    return replace(found, states_examined=examined + found.states_examined)
+
+
+def search(domain: Domain, start: State, objective: str, max_states: int, successors, depth_first=False) -> Plan:
+    """Graph search from ``start``. Breadth-first finds a shortest plan in any domain. Depth-first is used
+    only where every plan has the same length (fill domains), so the first plan it finds is also shortest;
+    it explores successors in the given order, so the result is deterministic."""
+    frontier = deque([(start, ())])
     visited = {canonical(start)}
     examined = 0
-    while queue:
+    while frontier:
         if examined >= max_states:
             raise SearchLimit(f"Search stopped at {max_states} examined states")
-        state, path = queue.popleft()
+        state, path = frontier.pop() if depth_first else frontier.popleft()
         examined += 1
         if achieved(domain, state, objective):
             return Plan(path, examined)
-        for action in actions(domain, state):
+        children = []
+        for action in successors(state):
             try:
                 successor, _ = transition(domain, state, action)
             except Rejected:
@@ -150,8 +268,12 @@ def plan(domain: Domain, start: State, objective: str, max_states: int = 10000) 
             key = canonical(successor)
             if key not in visited:
                 visited.add(key)
-                queue.append((successor, path + (action,)))
-    raise NoPlan(f"No legal plan after examining {examined} states")
+                children.append((successor, path + (action,)))
+        # A stack pops last-in first, so push in reverse to explore the first successor first.
+        frontier.extend(reversed(children) if depth_first else children)
+    error = NoPlan(f"No legal plan after examining {examined} states")
+    error.states_examined = examined
+    raise error
 
 
 CLASSIFICATIONS = {
@@ -179,7 +301,7 @@ class Analysis:
     live_states: int  # reachable states from which the objective can still be reached
     decision_points: int  # live states, short of the objective, with more than one legal action
     dead_ends: tuple[DeadEnd, ...]  # in breadth-first order of the state they are taken from
-    plan: tuple[Action, ...]  # the shortest plan, identical to plan(); the script when forced
+    plan: tuple[Action, ...]  # the shortest plan, identical to plan(reduce=False); the script when forced
 
     @property
     def summary(self) -> str:

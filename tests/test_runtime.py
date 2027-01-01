@@ -1,5 +1,6 @@
 import copy
 import json
+import random
 import sqlite3
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from intent_runtime.runtime import (
     actions,
     analyse,
     evaluations,
+    fill_order,
     plan,
     run,
     transition,
@@ -508,6 +510,99 @@ class RosteringTests(unittest.TestCase):
         self.assertEqual(analysis.classification, "constrained")
         self.assertTrue(analysis.dead_ends)
         self.assertTrue(all(dead.after for dead in analysis.dead_ends))
+
+
+class ReducedSearchTests(unittest.TestCase):
+    """SPEC 9.1.1: the fill-domain shortcut may change speed, never answers."""
+
+    SLOTS = """domain slots
+entity Slot:
+    value: int?
+entity Filler:
+    size: int
+capability fill(slot: Slot, filler: Filler):
+    requires slot.value == null
+    set slot.value = filler.size
+    emits Filled
+objective filled:
+    ensure forall slot in Slot:
+        slot.value != null
+"""
+
+    def test_only_fill_domains_are_reduced(self):
+        self.assertEqual(
+            fill_order(load("rostering")[1], "roster_filled"), {("Shift", "worker"): [("assign", "shift")]}
+        )
+        self.assertIsNone(fill_order(load()[1], "fulfil_orders"))
+        self.assertIsNone(fill_order(load("publishing")[1], "publish_approved"))
+        self.assertIsNotNone(fill_order(parse(self.SLOTS), "filled"))
+        unfill = "capability clear(slot: Slot):\n    set slot.value = null\n    emits Cleared\n"
+        for source in [
+            self.SLOTS.replace("    requires slot.value == null\n", ""),  # may overwrite
+            self.SLOTS.replace("size: int", "size: int?"),  # may write null
+            self.SLOTS.replace("slot.value != null", "slot.value != null and slot.value > 1"),  # asks for more
+            self.SLOTS + unfill,
+        ]:
+            with self.subTest(source=source):
+                self.assertIsNone(fill_order(parse(source), "filled"))
+
+    def test_reduction_examines_far_fewer_states(self):
+        _, domain, seed = load("rostering")
+        reduced = plan(domain, seed, "roster_filled")
+        full = plan(domain, seed, "roster_filled", reduce=False)
+        self.assertEqual((reduced.reduced, full.reduced), (True, False))
+        self.assertEqual(len(reduced.actions), len(full.actions))
+        self.assertLess(reduced.states_examined * 10, full.states_examined)
+
+    def test_falls_back_when_the_fixed_order_misses_a_plan(self):
+        # Slot "a" sorts first but may only be filled last, so the fixed order cannot find a plan.
+        domain = parse(
+            self.SLOTS
+            + "invariant a_goes_last:\n    forall slot in Slot:\n"
+            + "        slot.id == 'a' and slot.value != null implies forall(o in Slot, o.value != null)\n"
+        )
+        seed = {"Slot": {name: {"value": None} for name in "abc"}, "Filler": {"x": {"size": 1}}}
+        found = plan(domain, seed, "filled")
+        self.assertFalse(found.reduced)
+        self.assertEqual([dict(a.bindings)["slot"] for a in found.actions], ["b", "c", "a"])
+
+    def test_agrees_with_full_search_on_random_rosters(self):
+        _, domain, _ = load("rostering")
+        rng, outcomes = random.Random(0), set()
+        for case in range(25):
+            workers = {f"w{i}": {"senior": rng.random() < 0.5, "max_shifts": rng.randint(1, 2)} for i in range(3)}
+            shifts = {
+                f"d{day}-{period}": {
+                    "day": day,
+                    "period": period,
+                    "needs_senior": rng.random() < 0.5,
+                    "worker": None,
+                }
+                for day in (1, 2)
+                for period in ("morning", "night")
+            }
+            leave = {"l": {"worker": rng.choice(list(workers)), "day": rng.randint(1, 2)}}
+            state = {"Worker": workers, "Shift": shifts, "Leave": leave}
+            with self.subTest(case=case):
+                lengths, examined = [], []
+                for reduce in (True, False):
+                    try:
+                        found = plan(domain, state, "roster_filled", reduce=reduce)
+                    except NoPlan:
+                        lengths.append(None)
+                        continue
+                    steps = found.actions
+                    examined.append(found.states_examined)
+                    result = state
+                    for step in steps:
+                        result, _ = transition(domain, result, step)
+                    self.assertTrue(achieved(domain, result, "roster_filled"))
+                    lengths.append(len(steps))
+                self.assertEqual(*lengths)
+                if examined:
+                    self.assertLessEqual(*examined)
+                outcomes.add(lengths[0])
+        self.assertEqual(outcomes, {None, 4})  # the sample covers both possible and impossible rosters
 
 
 if __name__ == "__main__":
