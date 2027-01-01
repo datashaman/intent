@@ -1,6 +1,6 @@
 # Design: recording values that real steps return (v0.4)
 
-**Status:** accepted, including the recommendations in [§8](#8-decisions). [§9](#9-building-and-testing-it) lists the stages. Stage 1 is built; [SPEC §3.7](../SPEC.md#37-returned-values) describes it exactly.
+**Status:** accepted, including the recommendations in [§8](#8-decisions). [§9](#9-building-and-testing-it) lists the stages. Stages 1 and 2 are built; SPEC [§3.7](../SPEC.md#37-returned-values) and [§9.4](../SPEC.md#94-real-steps) describe them exactly.
 
 This builds on [real steps](design-real-steps.md), which left returned values out.
 

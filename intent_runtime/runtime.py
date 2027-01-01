@@ -10,7 +10,7 @@ import json
 import sqlite3
 import uuid
 from collections import deque
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -22,9 +22,11 @@ from .language import (
     Checker,
     Domain,
     DomainError,
+    Field,
     Rejected,
     State,
     boolean,
+    describe,
     evaluate,
     facts,
     integer,
@@ -32,6 +34,8 @@ from .language import (
     require,
 )
 from .solver import Unsupported, finished_state
+
+Values = Mapping[str, Any]  # what a real step returned, such as {"order.tracking": "1Z999"}
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,16 @@ def canonical(state: State) -> str:
     return json.dumps(state, sort_keys=True, separators=(",", ":"))
 
 
+def has_type(spec: Field, value: Any) -> bool:
+    return {
+        "int": type(value) is int,
+        "str": type(value) is str,
+        "bool": type(value) is bool,
+        "enum": type(value) is str and value in spec.values,
+        "ref": type(value) is str,
+    }[spec.kind]
+
+
 def validate_state(domain: Domain, state: State) -> None:
     require(type(state) is dict and set(state) == set(domain.entities), "State entity types do not match domain")
     for entity, fields in domain.entities.items():
@@ -97,14 +111,7 @@ def validate_state(domain: Domain, state: State) -> None:
                 if value is None:
                     require(spec.nullable, f"{entity}/{entity_id}.{name}: not nullable")
                     continue
-                valid = {
-                    "int": type(value) is int,
-                    "str": type(value) is str,
-                    "bool": type(value) is bool,
-                    "enum": type(value) is str and value in spec.values,
-                    "ref": type(value) is str,
-                }[spec.kind]
-                require(valid, f"{entity}/{entity_id}.{name}: invalid {spec.kind}")
+                require(has_type(spec, value), f"{entity}/{entity_id}.{name}: invalid {spec.kind}")
                 if spec.kind == "ref" and value not in state[spec.values[0]]:
                     # Data-dependent, like an invariant: an illegal state, not a spec error.
                     raise Rejected(f"{entity}/{entity_id}.{name}: missing referenced entity")
@@ -121,8 +128,11 @@ def actions(domain: Domain, state: State):
             yield Action(cap.name, tuple(zip(aliases, ids, strict=True)))
 
 
-def transition(domain: Domain, state: State, action: Action) -> tuple[State, list[dict[str, Any]]]:
-    """Simulate an atomic transition. All RHS expressions read pre-state."""
+def transition(
+    domain: Domain, state: State, action: Action, returned: Values | None = None
+) -> tuple[State, list[dict[str, Any]]]:
+    """Simulate an atomic transition. All RHS expressions read pre-state. Without ``returned``, the fields that
+    a real step returns get a stand-in."""
     require(action.capability in domain.capabilities, "Unknown capability")
     cap = domain.capabilities[action.capability]
     bindings = dict(action.bindings)
@@ -144,7 +154,10 @@ def transition(domain: Domain, state: State, action: Action) -> tuple[State, lis
             raise Rejected(f"{action}: aliased effects write the same field")
         targets.add(target)
         before = state[entity][entity_id][name]
-        after = evaluate(effect.expression, domain, state, scope)
+        if effect.returned and returned is not None:
+            after = returned[effect.target]
+        else:
+            after = evaluate(effect.expression, domain, state, scope)
         if effect.operator == "+=":
             after = integer(before) + integer(after)
         elif effect.operator == "-=":
@@ -155,6 +168,29 @@ def transition(domain: Domain, state: State, action: Action) -> tuple[State, lis
         result[update["entity"]][update["id"]][update["field"]] = update["after"]
     validate_state(domain, result)
     return result, updates
+
+
+def returned_fields(domain: Domain, action: Action) -> dict[str, Field]:
+    """What a real step has to return, such as ``order.tracking``, and its type."""
+    cap = domain.capabilities[action.capability]
+    targets = ((target, *target.split(".")) for target in cap.returns)
+    return {target: domain.entities[cap.parameters[alias]][name] for target, alias, name in targets}
+
+
+def returned_values(domain: Domain, action: Action, given: Any) -> Values:
+    """The values that the action has to return, taken from ``given``. Raises DomainError if that is not
+    possible. Anything else in ``given`` is ignored: the step has happened, so this is no time to be strict."""
+    fields = returned_fields(domain, action)
+    if fields:
+        require(
+            isinstance(given, Mapping),
+            f"{', '.join(fields)} is missing: got {repr(given)[:200]} instead of named values",
+        )
+    for target, spec in fields.items():
+        require(given.get(target) is not None, f"{target} is missing")
+        wanted = describe(replace(spec, nullable=False))
+        require(has_type(spec, given[target]), f"{target} is {repr(given[target])[:200]}, not {wanted}")
+    return {target: given[target] for target in fields}
 
 
 def achieved(domain: Domain, state: State, objective: str) -> bool:
@@ -508,7 +544,13 @@ class Attempt:
     settled_by: str | None  # "handler", "check", "repeat" or "person"
     error: str | None
 
+    @property
+    def lacks_value(self) -> bool:
+        """The step is known to have been done, but is open because a value it returned is missing."""
+        return self.outcome is None and (self.error or "").startswith(DONE_BUT)
 
+
+DONE_BUT = "the step was done, but "  # starts the error of an attempt that lacks a value (see lacks_value)
 ERROR_LIMIT = 4096  # characters of error output kept per attempt
 
 # The index allows one open attempt at a time. The trigger freezes the state while there is one, so what the
@@ -585,10 +627,13 @@ class Journal:
             raise Conflict(f"Expected revision {expected_revision}, found {revision}")
         return state
 
-    def _apply(self, action: Action, expected_revision: int) -> int:
+    def _apply(self, action: Action, expected_revision: int, returned: Values | None = None) -> int:
         """Write the action's new state and event. Only call this inside a transaction."""
-        new_state, changes = transition(self.domain, self._check_revision(expected_revision), action)
-        self.require_no_returns([action])  # the new state holds stand-ins for what it returns
+        state = self._check_revision(expected_revision)
+        if returned is None:
+            transition(self.domain, state, action)  # if it is illegal as well, say that first
+            self.require_no_returns([action])
+        new_state, changes = transition(self.domain, state, action, returned or {})  # so never with a stand-in
         revision = expected_revision + 1
         self.connection.execute(
             "UPDATE runtime_state SET revision=?, state=? WHERE singleton=1", (revision, canonical(new_state))
@@ -639,7 +684,6 @@ class Journal:
         """Record that a real step is about to start. The action must be legal."""
         with self._transaction():
             transition(self.domain, self._check_revision(expected_revision), action)
-            self.require_no_returns([action])
             self.connection.execute(
                 "INSERT INTO attempts(key,revision,capability,bindings,command) VALUES (?,?,?,?,?)",
                 (
@@ -657,11 +701,18 @@ class Journal:
         self._update_open(attempt, "tries=tries+1, ended_at=NULL")
 
     def unclear(self, attempt: Attempt, error: str) -> None:
-        """Record that the handler ended without showing whether the step happened. The attempt stays open."""
+        """Record why the attempt can't be settled yet. It stays open. Once the step is known to have been done,
+        a later failure can't take that back, so the error keeps saying so."""
+        known = self.open_attempt()
+        if known is not None and known.lacks_value and not error.startswith(DONE_BUT):
+            error = known.error
         self._update_open(attempt, "ended_at=CURRENT_TIMESTAMP, error=?", error[-ERROR_LIMIT:])
 
-    def settle(self, attempt: Attempt, outcome: Outcome, settled_by: str) -> None:
-        """Close an attempt. If the step was done, commit its predicted state and event at the same time."""
+    def settle(self, attempt: Attempt, outcome: Outcome, settled_by: str, returned: Values | None = None) -> None:
+        """Close an attempt. If the step was done, commit its predicted state and event at the same time, with
+        the values it ``returned``."""
+        if outcome is Outcome.DONE:
+            returned = returned_values(self.domain, attempt.action, returned or {})
         require(outcome in (Outcome.DONE, Outcome.NOT_DONE), "An attempt can only be settled as done or not-done")
         with self._transaction():
             self._update_open(
@@ -671,7 +722,7 @@ class Journal:
                 settled_by,
             )
             if outcome is Outcome.DONE:
-                self._apply(attempt.action, attempt.revision)
+                self._apply(attempt.action, attempt.revision, returned)
 
     def _update_open(self, attempt: Attempt, assignments: str, *values: str | None) -> None:
         updated = self.connection.execute(

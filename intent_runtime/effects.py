@@ -13,8 +13,20 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from .language import DomainError, require
-from .runtime import Action, Attempt, Journal, Outcome, StepFailed, run, transition
+from .language import DomainError, Field, require
+from .runtime import (
+    DONE_BUT,
+    Action,
+    Attempt,
+    Journal,
+    Outcome,
+    StepFailed,
+    Values,
+    returned_fields,
+    returned_values,
+    run,
+    transition,
+)
 
 
 class NotDone(Exception):
@@ -26,14 +38,15 @@ class Unclear(Exception):
 
 
 class Unsettled(DomainError):
-    """A real step may or may not have happened, and only a person can find out."""
+    """Only a person can find out whether a real step happened, or what it returned."""
 
     def __init__(self, attempt: Attempt):
         reason = attempt.error or "the run stopped before its outcome was recorded"
-        super().__init__(
-            f"Attempt {attempt.id}, {attempt.action}, may or may not have happened. "
-            f"Find out which, then resolve it as done or not-done. What is known: {reason}"
-        )
+        if attempt.lacks_value:
+            message = "was done, but a value it returned is missing. Find it, then resolve it as done with that value."
+        else:
+            message = "may or may not have happened. Find out which, then resolve it as done or not-done."
+        super().__init__(f"Attempt {attempt.id}, {attempt.action}, {message} What is known: {reason}")
         self.attempt = attempt
 
 
@@ -48,7 +61,8 @@ class Step:
     key: str  # identifies this operation: send it along, so the other system can recognise a repeat
     action: Action
     records: dict[str, dict[str, Any]]  # parameter name -> the record it is bound to, including its "id"
-    changes: list[dict[str, Any]]  # what will be recorded if the step is done
+    changes: list[dict[str, Any]]  # what will be recorded if the step is done, apart from what it returns
+    returns: dict[str, Field]  # what the handler has to return, such as "order.tracking", and its type
     lock_fd: int  # pass to child processes (``pass_fds``) so the next run can tell if they are still working
 
 
@@ -57,9 +71,11 @@ class Handler:
     """How to do one capability for real.
 
     ``perform`` returns None when the step is done and raises NotDone when it certainly did not happen. Any
-    other exception or result leaves the outcome unknown.
+    other exception or result leaves the outcome unknown. If the capability returns values, ``perform`` returns
+    them instead of None, such as {"order.tracking": "1Z999"}.
 
-    ``check``, if given, asks the real system whether the step happened.
+    ``check``, if given, asks the real system whether the step happened. If it did and the capability returns
+    values, ``check`` returns them instead of Outcome.DONE.
 
     ``idempotent`` allows an unknown step to be performed again with the same key. Only set it if the other
     system ignores a repeated key.
@@ -70,8 +86,8 @@ class Handler:
     ``command`` is only recorded with each attempt, to show later what was run.
     """
 
-    perform: Callable[[Step], None] | None
-    check: Callable[[Step], Outcome] | None = None
+    perform: Callable[[Step], Values | None] | None
+    check: Callable[[Step], Outcome | Values] | None = None
     idempotent: bool = False
     retries: int = 0
     command: tuple[str, ...] | None = None
@@ -89,8 +105,8 @@ def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, H
     missing, unknown = sorted(capabilities - set(handlers)), sorted(set(handlers) - capabilities)
     require(not missing, f"No handler for: {', '.join(missing)}")
     require(not unknown, f"Handlers for unknown capabilities: {', '.join(unknown)}")
-    returning = sorted(name for name in capabilities if journal.domain.capabilities[name].returns)
-    require(not returning, f"Handlers cannot return values yet, which is needed for: {', '.join(returning)}")
+    made_up = sorted(n for n in capabilities if journal.domain.capabilities[n].returns and not handlers[n].perform)
+    require(not made_up, f"Needs a real step, because it returns a value: {', '.join(made_up)}")
     with Lock(journal) as lock:
         journal.allow_real_steps()
 
@@ -101,18 +117,19 @@ def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, H
             retries = 0
             while True:
                 attempt = journal.start(action, revision, handler.command)
-                outcome, error = perform(handler, describe(journal, attempt, lock))
+                report = perform(journal, handler, describe(journal, attempt, lock))
+                outcome = report.outcome
                 if outcome is not Outcome.DONE:
-                    journal.unclear(attempt, error)
+                    journal.unclear(attempt, report.error)
                     lock.renew()  # whatever the handler says, a process it left behind could still do the step
                 if outcome is Outcome.UNKNOWN:
                     outcome = find_out(journal, attempt, handler, lock)
                 else:
-                    journal.settle(attempt, outcome, "handler")
+                    journal.settle(attempt, outcome, "handler", report.returned)
                 if outcome is Outcome.DONE:
                     return revision + 1
                 if retries >= handler.retries:
-                    raise StepFailed(action, error)
+                    raise StepFailed(action, report.error)
                 time.sleep(RETRY_DELAY * 2**retries)
                 retries += 1
 
@@ -126,66 +143,102 @@ def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, H
         return committed + run(journal, objective, execute=execute, **options)
 
 
-def resolve(journal: Journal, attempt_id: int, outcome: Outcome) -> None:
-    """Settle an open attempt by hand, once a person has found out what happened."""
+def resolve(journal: Journal, attempt_id: int, outcome: Outcome, returned: Values | None = None) -> None:
+    """Settle an open attempt by hand, once a person has found out what happened and what it ``returned``."""
     with Lock(journal):  # not while the step could still be running
         attempt = journal.open_attempt()
         require(attempt is not None and attempt.id == attempt_id, f"Attempt {attempt_id} is not open")
-        journal.settle(attempt, outcome, "person")
+        known = returned_fields(journal.domain, attempt.action) if outcome is Outcome.DONE else {}
+        unknown = sorted(set(returned or {}) - set(known))
+        require(not unknown, f"Attempt {attempt_id} does not return {', '.join(unknown)} when it is {outcome}")
+        journal.settle(attempt, outcome, "person", returned)
 
 
 def describe(journal: Journal, attempt: Attempt, lock: Lock) -> Step:
     _, state = journal.snapshot()  # still what the attempt started from: an open attempt freezes the state
     _, changes = transition(journal.domain, state, attempt.action)
     parameters = journal.domain.capabilities[attempt.action.capability].parameters
-    records = {
-        alias: {"id": entity_id, **state[parameters[alias]][entity_id]} for alias, entity_id in attempt.action.bindings
-    }
-    return Step(attempt.key, attempt.action, records, changes, lock.fd)
+    bindings = dict(attempt.action.bindings)
+    records = {alias: {"id": bindings[alias], **state[entity][bindings[alias]]} for alias, entity in parameters.items()}
+    returns = returned_fields(journal.domain, attempt.action)
+    unknown = [(parameters[alias], bindings[alias], name) for alias, name in (r.split(".") for r in returns)]
+    return Step(
+        key=attempt.key,
+        action=attempt.action,
+        records=records,
+        changes=[c for c in changes if (c["entity"], c["id"], c["field"]) not in unknown],  # these hold stand-ins
+        returns=returns,
+        lock_fd=lock.fd,
+    )
 
 
-def perform(handler: Handler, step: Step) -> tuple[Outcome, str | None]:
+@dataclass(frozen=True)
+class Report:
+    """What a handler or a check said about a step."""
+
+    outcome: Outcome
+    error: str | None = None
+    returned: Values | None = None
+
+
+def done(journal: Journal, step: Step, given: Any) -> Report:
+    """The step was done. If a value is missing it can't be recorded, so that counts as unknown."""
+    try:
+        return Report(Outcome.DONE, returned=returned_values(journal.domain, step.action, given))
+    except DomainError as exc:
+        return Report(Outcome.UNKNOWN, DONE_BUT + str(exc))
+
+
+def perform(journal: Journal, handler: Handler, step: Step) -> Report:
     # KeyboardInterrupt and the like pass through: the attempt stays open, as it does after a crash.
     try:
         result = handler.perform(step)
     except NotDone as exc:
-        return Outcome.NOT_DONE, str(exc)
+        return Report(Outcome.NOT_DONE, str(exc))
     except Unclear as exc:
-        return Outcome.UNKNOWN, str(exc)
+        return Report(Outcome.UNKNOWN, str(exc))
     except Exception as exc:
-        return Outcome.UNKNOWN, f"{type(exc).__name__}: {exc}"
-    if result is not None:  # perhaps a False that was meant as a failure
-        return Outcome.UNKNOWN, f"the handler returned {result!r} instead of None"
-    return Outcome.DONE, None
+        return Report(Outcome.UNKNOWN, f"{type(exc).__name__}: {exc}")
+    if result is not None and not step.returns:  # perhaps a False that was meant as a failure
+        return Report(Outcome.UNKNOWN, f"the handler returned {result!r} instead of None")
+    if result is False:
+        return Report(Outcome.UNKNOWN, "the handler returned False instead of its values")
+    return done(journal, step, result)
 
 
-def check(handler: Handler, step: Step) -> Outcome:
+def check(journal: Journal, attempt: Attempt, handler: Handler, step: Step) -> Report:
     if handler.check is None:
-        return Outcome.UNKNOWN
+        return Report(Outcome.UNKNOWN)
     try:
-        outcome = handler.check(step)
+        answer = handler.check(step)
     except Exception:
-        return Outcome.UNKNOWN
-    return outcome if isinstance(outcome, Outcome) else Outcome.UNKNOWN
+        return Report(Outcome.UNKNOWN)
+    if answer is Outcome.DONE or step.returns and isinstance(answer, Mapping):
+        report = done(journal, step, {} if answer is Outcome.DONE else answer)
+        if report.error:
+            journal.unclear(attempt, report.error)
+        return report
+    if answer is Outcome.NOT_DONE and not journal.open_attempt().lacks_value:
+        return Report(Outcome.NOT_DONE)
+    return Report(Outcome.UNKNOWN)  # including "not done" about a step that is known to have been done
 
 
 def find_out(journal: Journal, attempt: Attempt, handler: Handler, lock: Lock) -> Outcome:
     """Settle an attempt whose outcome is unknown, or raise Unsettled (or Busy) and leave it open. Only call
     this with a newly taken lock: a process still running could do the step after a check says "not done"."""
-    outcome, settled_by = check(handler, describe(journal, attempt, lock)), "check"
-    if outcome is Outcome.UNKNOWN and handler.idempotent and handler.perform is not None:
+    report, settled_by = check(journal, attempt, handler, describe(journal, attempt, lock)), "check"
+    if report.outcome is Outcome.UNKNOWN and handler.idempotent and handler.perform is not None:
         journal.retry(attempt)
-        outcome, error = perform(handler, describe(journal, attempt, lock))
-        settled_by = "repeat"
-        if outcome is not Outcome.DONE:
+        report, settled_by = perform(journal, handler, describe(journal, attempt, lock)), "repeat"
+        if report.outcome is not Outcome.DONE:
             # Even "not done" only speaks for this try. An earlier one may still have gone through.
-            journal.unclear(attempt, error or "the repeat was not done")
+            journal.unclear(attempt, report.error or "the repeat was not done")
             lock.renew()
-            outcome, settled_by = check(handler, describe(journal, attempt, lock)), "check"
-    if outcome is Outcome.UNKNOWN:
+            report, settled_by = check(journal, attempt, handler, describe(journal, attempt, lock)), "check"
+    if report.outcome is Outcome.UNKNOWN:
         raise Unsettled(journal.open_attempt())
-    journal.settle(attempt, outcome, settled_by)
-    return outcome
+    journal.settle(attempt, report.outcome, settled_by, report.returned)
+    return report.outcome
 
 
 class Lock:

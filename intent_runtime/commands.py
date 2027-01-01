@@ -15,9 +15,10 @@ from typing import Any
 
 from .effects import RECORD_ONLY, Handler, NotDone, Step, Unclear
 from .language import DomainError, require
-from .runtime import ERROR_LIMIT, Outcome
+from .runtime import ERROR_LIMIT, Outcome, Values
 
 DEFAULT_TIMEOUT = 60.0  # seconds
+OUTPUT_LIMIT = 1_000_000  # bytes read of what a command prints as an answer
 GRACE = 5.0  # seconds between asking a command to stop and killing it
 
 
@@ -77,53 +78,80 @@ def payload(step: Step) -> dict[str, Any]:
         "bindings": dict(step.action.bindings),
         "records": step.records,
         "changes": step.changes,
+        "returns": list(step.returns),
     }
 
 
 @dataclass(frozen=True)
 class Perform:
-    """Does a step: exit code 0 means done."""
+    """Does a step: exit code 0 means done. If the step returns values, the command prints them as JSON."""
 
     command: Command
     failure: Outcome = Outcome.UNKNOWN  # what any other exit code means
 
-    def __call__(self, step: Step) -> None:
-        # A file and not a pipe, so that we don't wait for background processes which keep it open.
-        with tempfile.TemporaryFile() as output:
+    def __call__(self, step: Step) -> Any:
+        # Files and not pipes, so that we don't wait for background processes which keep them open.
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as values:
+            stdout = values if step.returns else output
             try:
-                code = self.command.run(step, output, subprocess.STDOUT, pass_fds=(step.lock_fd,))
+                code = self.command.run(step, stdout, output, pass_fds=(step.lock_fd,))
             except subprocess.TimeoutExpired:
-                raise Unclear(with_output(f"timed out after {self.command.timeout:g} seconds", output)) from None
+                raise Unclear(
+                    with_output(f"timed out after {self.command.timeout:g} seconds", output, values)
+                ) from None
             except OSError as exc:
                 raise NotDone(f"could not start {self.command.argv[0]}: {exc.strerror or exc}") from None
             if code < 0:
-                raise Unclear(with_output(f"killed by signal {-code}", output))
+                raise Unclear(with_output(f"killed by signal {-code}", output, values))
             if code > 0:
                 error = NotDone if self.failure is Outcome.NOT_DONE else Unclear
-                raise error(with_output(f"exit code {code}", output))
+                raise error(with_output(f"exit code {code}", output, values))
+            return json_from(values) if step.returns else None
 
 
-def with_output(reason: str, output) -> str:
-    """Add the end of what the command printed, leaving room for the reason."""
-    size = output.seek(0, os.SEEK_END)
-    output.seek(max(0, size - (ERROR_LIMIT - 200)))
-    text = output.read().decode(errors="replace").strip()
-    return f"{reason}: {text}" if text else reason
+def json_from(file) -> Any:
+    """What a command printed, as JSON. If it isn't JSON, the text itself, to show what was wrong with it."""
+    file.seek(0)
+    text = file.read(OUTPUT_LIMIT).decode(errors="replace").strip()
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return text
+
+
+def with_output(reason: str, *files) -> str:
+    """Add the end of what the command printed, leaving room for the reason. Uses the first file with anything
+    in it."""
+    for file in files:
+        size = file.seek(0, os.SEEK_END)
+        file.seek(max(0, size - (ERROR_LIMIT - 200)))
+        if text := file.read().decode(errors="replace").strip():
+            return f"{reason}: {text}"
+    return reason
 
 
 @dataclass(frozen=True)
 class Check:
     """Asks whether a step happened. The command must say so in words, because scripts that merely break also
-    exit with a code such as 1."""
+    exit with a code such as 1. If the step returns values, they follow as JSON: done {"order.tracking": "1Z"}."""
 
     command: Command
 
-    def __call__(self, step: Step) -> Outcome:
+    def __call__(self, step: Step) -> Outcome | Values:
         with tempfile.TemporaryFile() as output:
             code = self.command.run(step, output, None)
             output.seek(0)
-            answer = output.read(100).decode(errors="replace").strip()
-        return Outcome(answer) if code == 0 else Outcome.UNKNOWN
+            answer = output.read(OUTPUT_LIMIT).decode(errors="replace").strip()
+        if code != 0:
+            return Outcome.UNKNOWN
+        word, _, rest = answer.partition(" ")
+        if step.returns and word == Outcome.DONE and rest:
+            try:
+                values = json.loads(rest)
+            except (ValueError, RecursionError):
+                values = None
+            return values if isinstance(values, dict) else Outcome.DONE  # done, but the values are missing
+        return Outcome(answer)
 
 
 def load_handlers(path: str | Path) -> dict[str, Handler]:

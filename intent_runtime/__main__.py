@@ -6,12 +6,24 @@ import sqlite3
 import sys
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .commands import load_handlers
 from .effects import Unsettled, resolve, run_with_handlers
-from .language import DomainError, parse
-from .runtime import SOLVERS, Journal, Outcome, achieved, analyse, evaluations, plan, run, validate_state
+from .language import DomainError, describe, parse, require
+from .runtime import (
+    SOLVERS,
+    Journal,
+    Outcome,
+    achieved,
+    analyse,
+    evaluations,
+    plan,
+    returned_fields,
+    run,
+    validate_state,
+)
 
 NEEDS_A_PERSON = 3  # exit code when a real step may or may not have happened (1: any other error, 2: usage)
 
@@ -19,6 +31,23 @@ NEEDS_A_PERSON = 3  # exit code when a real step may or may not have happened (1
 def seed_for(spec: Path) -> Path:
     """The seed that sits next to a spec by convention: ``foo.intent`` -> ``foo.seed.json``."""
     return spec.with_name(spec.name.removesuffix(".intent") + ".seed.json")
+
+
+def values_from(journal: Journal, arguments: list[str]) -> dict[str, Any]:
+    """Read --value arguments, using the types of the fields that the open attempt returns."""
+    attempt = journal.open_attempt()
+    fields = returned_fields(journal.domain, attempt.action) if attempt else {}
+    values: dict[str, Any] = {}
+    for argument in arguments:
+        name, separator, text = argument.partition("=")
+        require(bool(separator), f"--value must look like order.tracking=1Z999, not {argument}")
+        require(name not in values, f"--value {name} is given twice")
+        kind = fields[name].kind if name in fields else "str"  # resolve reports unknown names
+        try:
+            values[name] = {"int": int, "bool": {"true": True, "false": False}.__getitem__}.get(kind, str)(text)
+        except (ValueError, KeyError):
+            raise DomainError(f"--value {name} must be {describe(fields[name])}, not {text}") from None
+    return values
 
 
 def check(specs: list[Path], seed: Path | None) -> int:
@@ -92,6 +121,9 @@ def main() -> int:
     resolve_cmd = sub.add_parser("resolve", help="say what happened to a real step whose outcome is not known")
     resolve_cmd.add_argument("attempt", type=int, metavar="ID", help="its ID in `intent attempts`")
     resolve_cmd.add_argument("outcome", choices=[Outcome.DONE.value, Outcome.NOT_DONE.value])
+    resolve_cmd.add_argument(
+        "--value", action="append", default=[], metavar="FIELD=VALUE", help="what it returned: order.tracking=1Z999"
+    )
     check_cmd = sub.add_parser("check", help="parse and type-check specs (and their seeds) without a database")
     check_cmd.add_argument("specs", nargs="*", type=Path, metavar="SPEC", help="specs to check (default: --spec)")
     args = parser.parse_args()
@@ -163,14 +195,15 @@ def main() -> int:
             elif args.command == "attempts":
                 output = [asdict(attempt) | {"action": str(attempt.action)} for attempt in journal.attempts()]
             elif args.command == "resolve":
-                resolve(journal, args.attempt, Outcome(args.outcome))
+                resolve(journal, args.attempt, Outcome(args.outcome), values_from(journal, args.value))
                 output = {"attempt": args.attempt, "outcome": args.outcome, "revision": journal.snapshot()[0]}
             else:
                 output = journal.events()
             print(json.dumps(output, indent=2))
     except Unsettled as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        print(f"To resolve it: intent resolve {exc.attempt.id} done (or not-done)", file=sys.stderr)
+        values = "".join(f" --value {name}=..." for name in domain.capabilities[exc.attempt.action.capability].returns)
+        print(f"To resolve it: intent resolve {exc.attempt.id} done{values} (or not-done)", file=sys.stderr)
         return NEEDS_A_PERSON
     except KeyboardInterrupt:
         print("Interrupted", file=sys.stderr)

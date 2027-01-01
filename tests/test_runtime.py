@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from intent_runtime.effects import RECORD_ONLY, Handler, run_with_handlers
+from intent_runtime.effects import RECORD_ONLY, run_with_handlers
 from intent_runtime.language import DomainError, Rejected, evaluate, expression, parse
 from intent_runtime.runtime import (
     SOLVERS,
@@ -940,11 +940,8 @@ objective weighed_and_shipped:
             for record_only in (False, True):
                 with self.assertRaisesRegex(DomainError, "only a real step can provide"):
                     journal.commit(ship, 1, record_only=record_only)
-            journal.allow_real_steps()
-            with self.assertRaisesRegex(DomainError, "only a real step can provide"):
-                journal.start(ship, 1)
-            handlers = {"ship": Handler(lambda step: None), "weigh": RECORD_ONLY}
-            with self.assertRaisesRegex(DomainError, "cannot return values yet, which is needed for: ship"):
+            handlers = {"ship": RECORD_ONLY, "weigh": RECORD_ONLY}
+            with self.assertRaisesRegex(DomainError, "Needs a real step, because it returns a value: ship"):
                 run_with_handlers(journal, "weighed_and_shipped", handlers)
             self.assertEqual((journal.snapshot()[0], journal.attempts()), (1, []))
 

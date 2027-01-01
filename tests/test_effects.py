@@ -19,7 +19,7 @@ from intent_runtime.effects import (
     resolve,
     run_with_handlers,
 )
-from intent_runtime.language import DomainError
+from intent_runtime.language import DomainError, parse
 from intent_runtime.runtime import Action, Blocked, Journal, NoPlan, Outcome, SearchLimit, achieved, plan, run
 
 from .test_runtime import load
@@ -65,7 +65,7 @@ class EffectsTestCase(unittest.TestCase):
         def perform(step):
             if step.records.get("stock", {}).get("id") == warehouse:
                 raise NotDone(f"{warehouse} is closed")
-            self.write(step)
+            return self.write(step)
 
         return perform
 
@@ -316,6 +316,197 @@ class AnotherWayTests(EffectsTestCase):
         return limited_plan
 
 
+# Fulfilment, where the warehouse confirms each reservation with a number and the courier gives a tracking code.
+RETURNS = (
+    ("    stock: ref(Stock)?\n", "    stock: ref(Stock)?\n    confirmation: int?\n    tracking: str?\n"),
+    ("    emits StockReserved\n", "    returns order.confirmation\n    emits StockReserved\n"),
+    ("    emits OrderShipped\n", "    returns order.tracking\n    emits OrderShipped\n"),
+    (
+        "objective fulfil_orders:",
+        """invariant returned_values_are_there:
+    forall order in Order:
+        (order.status == pending) == (order.confirmation == null)
+
+invariant shipped_orders_can_be_tracked:
+    forall order in Order:
+        (order.status == shipped) == (order.tracking != null)
+
+objective fulfil_orders:""",
+    ),
+)
+
+
+class ReturnsTestCase(EffectsTestCase):
+    def setUp(self):
+        super().setUp()
+        for old, new in RETURNS:
+            assert self.source.count(old) == 1
+            self.source = self.source.replace(old, new)
+        self.domain = parse(self.source)
+        for order in self.seed["Order"].values():
+            order.update(confirmation=None, tracking=None)
+        self.values = self.directory / "values"  # what the pretend world gave out, by key
+
+    def given_out(self):
+        lines = self.values.read_text().splitlines() if self.values.exists() else []
+        return dict(json.loads(line) for line in lines)
+
+    def write(self, step):
+        """Do the step, or if this key was seen before, give the same answer again."""
+        given = self.given_out()
+        if step.key not in given:
+            number = random.SystemRandom().randrange(1, 10**9)
+            values = {"order.confirmation": number, "order.tracking": f"T{number}"}
+            given[step.key] = {name: values[name] for name in step.returns}
+            with self.values.open("a") as file:
+                file.write(json.dumps([step.key, given[step.key]]) + "\n")
+        super().write(step)
+        return given[step.key] or None
+
+    def look(self, step):
+        if super().look(step) is NOT_DONE:
+            return NOT_DONE
+        return self.given_out()[step.key] or DONE
+
+    def assert_values_are_real(self, journal):
+        """Every returned value in the journal is the one the world gave out for that step."""
+        events = {event["revision"]: event for event in journal.events()}
+        for attempt in journal.attempts():
+            if attempt.outcome is DONE:
+                changes = {f"order.{c['field']}": c["after"] for c in events[attempt.revision + 1]["changes"]}
+                for name, value in self.given_out()[attempt.key].items():
+                    self.assertEqual(changes[name], value)
+        for order in journal.snapshot()[1]["Order"].values():
+            self.assertEqual(order["tracking"] is None, order["status"] != "shipped")
+
+
+class ReturnedValueTests(ReturnsTestCase):
+    def reserve(self, perform, error=Unsettled, **options):
+        """Run only reservations on a new database, expecting it to stop."""
+        self.db = self.directory / f"{len(list(self.directory.iterdir()))}.db"
+        journal = self.open()
+        with self.assertRaises(error) as caught:
+            run_with_handlers(journal, "reserve_orders", self.handlers(perform, **options))
+        self.assertEqual(journal.snapshot(), (0, self.seed))
+        return journal, journal.attempts()[-1], str(caught.exception)
+
+    def test_values_are_recorded_and_reach_later_steps(self):
+        steps = []
+
+        def perform(step):
+            steps.append(step)
+            return self.write(step)
+
+        journal = self.open()
+        run_with_handlers(journal, "fulfil_orders", self.handlers(perform))
+        self.assert_values_are_real(journal)
+        ship = next(step for step in steps if step.action.capability == "ship")
+        recorded = journal.snapshot()[1]["Order"][ship.records["order"]["id"]]["confirmation"]
+        self.assertEqual(ship.records["order"]["confirmation"], recorded)
+        # The handler is told what to return, and never sees a stand-in.
+        self.assertEqual(list(ship.returns), ["order.tracking"])
+        self.assertEqual([c["field"] for c in ship.changes], ["status"])
+
+    def test_a_step_without_its_value_is_done_but_stays_open(self):
+        for result, reason in (
+            (None, "order.confirmation is missing: got None instead of named values"),
+            ("oops", "order.confirmation is missing: got 'oops' instead of named values"),
+            ({}, "order.confirmation is missing"),
+            ({"confirmation": 5}, "order.confirmation is missing"),
+            ({"order.confirmation": None}, "order.confirmation is missing"),
+            ({"order.confirmation": "5"}, "order.confirmation is '5', not int"),
+            ({"order.confirmation": True}, "order.confirmation is True, not int"),
+        ):
+            with self.subTest(result):
+                _, attempt, message = self.reserve(lambda step, result=result: result)
+                self.assertEqual(attempt.error, f"the step was done, but {reason}")
+                self.assertTrue(attempt.lacks_value)
+                self.assertIn("was done, but a value it returned is missing", message)
+        # False more likely means that it failed.
+        _, attempt, message = self.reserve(lambda step: False)
+        self.assertFalse(attempt.lacks_value)
+        self.assertIn("may or may not have happened", message)
+
+    def test_extra_values_are_ignored(self):
+        journal = self.open()
+        values = {"order.confirmation": 7, "order.tracking": "x", "note": "y"}
+        run_with_handlers(journal, "reserve_orders", self.handlers(lambda step: values))
+        orders = journal.snapshot()[1]["Order"]
+        self.assertEqual((orders["A-small"]["confirmation"], orders["A-small"]["tracking"]), (7, None))
+
+    def test_check_can_provide_the_value(self):
+        def forgets(step):
+            self.write(step)
+
+        journal = self.open()
+        run_with_handlers(journal, "reserve_orders", self.handlers(forgets, check=self.look))
+        self.assertEqual({(a.outcome, a.settled_by) for a in journal.attempts()}, {(DONE, "check")})
+        self.assert_values_are_real(journal)
+        # A check that only says "done" shows that it happened, which is worth knowing, but is not enough.
+        _, attempt, _ = self.reserve(self.raises(TimeoutError()), check=lambda step: DONE)
+        self.assertTrue(attempt.lacks_value)
+
+    def raises(self, error):
+        def perform(step):
+            raise error
+
+        return perform
+
+    def test_a_step_known_to_be_done_is_never_done_again(self):
+        # Once the handler has said it was done, neither a check nor a failed repeat can take that back,
+        # in this run or the next.
+        for options in ({"check": lambda step: NOT_DONE}, {"idempotent": True}):
+            with self.subTest(options):
+                tries = []
+
+                def perform(step, tries=tries):
+                    tries.append(step.key)
+                    if len(tries) > 1:
+                        raise NotDone("could not connect")
+
+                journal, attempt, _ = self.reserve(perform, **options)
+                for _ in range(2):
+                    with self.assertRaises(Unsettled):
+                        run_with_handlers(journal, "reserve_orders", self.handlers(perform, **options))
+                self.assertEqual(set(tries), {attempt.key})  # so at most repeats that the other system ignores
+                self.assertTrue(journal.open_attempt().lacks_value)
+                self.assertEqual(len(journal.attempts()), 1)
+
+    def test_an_idempotent_repeat_can_provide_the_value(self):
+        def forgets_once(step):
+            values = self.write(step)
+            return None if self.world().count(self.world()[-1]) == 1 else values
+
+        for check in (None, lambda step: DONE):
+            with self.subTest(check):
+                self.db = self.directory / f"{check}.db"
+                journal = self.open()
+                handlers = self.handlers(forgets_once, check=check, idempotent=True)
+                run_with_handlers(journal, "reserve_orders", handlers)
+                self.assertEqual({(a.settled_by, a.tries) for a in journal.attempts()}, {("repeat", 2)})
+                self.assert_values_are_real(journal)
+
+    def test_a_person_can_provide_the_value(self):
+        journal, attempt, _ = self.reserve(lambda step: None)
+        for outcome, values, message in (
+            (DONE, None, "order.confirmation is missing"),
+            (DONE, {"order.confirmation": "5"}, "order.confirmation is '5', not int"),
+            (DONE, {"order.confirmation": 5, "order.tracking": "x"}, "does not return order.tracking"),
+            (NOT_DONE, {"order.confirmation": 5}, "does not return order.confirmation when it is not-done"),
+        ):
+            with self.subTest(values), self.assertRaisesRegex(DomainError, message):
+                resolve(journal, attempt.id, outcome, values)
+            self.assertIsNotNone(journal.open_attempt())
+        resolve(journal, attempt.id, DONE, {"order.confirmation": 5})
+        order = dict(attempt.action.bindings)["order"]
+        self.assertEqual(journal.snapshot()[1]["Order"][order]["confirmation"], 5)
+
+    def test_returning_needs_a_real_step(self):
+        with self.assertRaisesRegex(DomainError, "Needs a real step, because it returns a value: ship"):
+            run_with_handlers(self.open(), "fulfil_orders", self.handlers() | {"ship": RECORD_ONLY})
+        self.assertEqual(self.world(), [])
+
+
 class OneAtATimeTests(EffectsTestCase):
     def test_nothing_else_can_change_the_state_during_a_step(self):
         blocked = []
@@ -460,8 +651,9 @@ class CrashTests(EffectsTestCase):
                 def dying(perform):
                     def wrapped(step):
                         point()
-                        perform(step)
+                        result = perform(step)
                         point()
+                        return result
 
                     return wrapped
 
@@ -488,7 +680,13 @@ class CrashTests(EffectsTestCase):
     def settle_by_hand(self, journal):
         attempt = journal.open_attempt()
         happened = attempt.key in dict(self.world())
-        resolve(journal, attempt.id, DONE if happened else NOT_DONE)
+        resolve(journal, attempt.id, DONE if happened else NOT_DONE, self.returned_by(attempt) if happened else None)
+
+    def returned_by(self, attempt):
+        return None
+
+    def assert_values_are_real(self, journal):
+        pass
 
     def assert_recovers(self, objective, mode, handlers):
         with Journal(self.db, self.source, self.domain, self.seed) as journal:
@@ -507,8 +705,10 @@ class CrashTests(EffectsTestCase):
                 world = list(dict.fromkeys(world))  # the other system ignores a key it has seen
             self.assertEqual([action for _, action in world], real)
             self.assertEqual([key for key, _ in world], [a.key for a in journal.attempts() if a.outcome is DONE])
+            self.assert_values_are_real(journal)
 
     def fresh_world(self, name):
+        self.values = self.directory / f"{name}.values"
         self.db, self.ledger = self.directory / f"{name}.db", self.directory / f"{name}.ledger"
 
     def test_every_single_crash(self):
@@ -535,6 +735,18 @@ class CrashTests(EffectsTestCase):
                             with Journal(self.db, self.source, self.domain, self.seed) as journal:
                                 self.settle_by_hand(journal)
                     self.assert_recovers("fulfil_orders", mode, self.modes()[mode])
+
+
+class ReturnedValueCrashTests(ReturnsTestCase, CrashTests):
+    """The same crashes, when steps return values that must not be lost or made up."""
+
+    def modes(self):
+        return {
+            name: handlers for name, handlers in super().modes().items() if name in ("person", "check", "idempotent")
+        }
+
+    def returned_by(self, attempt):
+        return self.given_out()[attempt.key]
 
 
 if __name__ == "__main__":

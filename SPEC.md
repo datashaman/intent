@@ -166,7 +166,7 @@ invariant matching_stock:
 
 ### 3.7 Returned values
 
-*New since v0.3. Handlers can't return values yet, so for now a capability with `returns` can be planned and analysed, but not run.*
+*New since v0.3.* A capability with `returns` can be planned and analysed like any other, but needs a handler to run ([§9.4](#94-real-steps)).
 
 ```text
 capability ship(order: Order):
@@ -495,27 +495,31 @@ Running an objective that already holds commits nothing. A run interrupted part-
 
 *New in v0.3.* From Python (`intent_runtime.effects`), `run_with_handlers(journal, objective, handlers)` runs an objective as in [§9.3](#93-running-an-objective), but performs each action for real. The action's effects ([§8](#8-transitions)) are then a prediction, recorded once the step is done. On the command line, `intent run OBJECTIVE --handlers FILE` does the same with commands ([§9.4.1](#941-handlers-file)).
 
-Every capability MUST have a `Handler` or be marked `RECORD_ONLY`, which commits the action as in §9.2 and does nothing else. This is checked before anything runs.
+Every capability MUST have a `Handler` or be marked `RECORD_ONLY`, which commits the action as in §9.2 and does nothing else. A capability that returns values MUST have a `Handler`. This is checked before anything runs.
 
 **Attempts.** For each action with a handler:
 
 1. In one transaction, check the revision and that the action is legal, and insert a row in the `attempts` table. This is durable before the handler starts.
-2. Call the handler, outside any transaction, with a `Step`: the attempt's `key`, the action, the records it is bound to, and the predicted changes.
-3. In one transaction, close the attempt and, if the step was **done**, write the predicted state and its event.
+2. Call the handler, outside any transaction, with a `Step`: the attempt's `key`, the action, the records it is bound to, the predicted changes, and what it has to return. Changes to returned fields are left out, since they are not known yet.
+3. In one transaction, close the attempt and, if the step was **done**, write the predicted state and its event, with the values that were returned.
 
 | The handler | Outcome |
 |---|---|
-| returns `None` | done |
+| returns `None` | done, if the capability returns no values |
+| returns a mapping with a value for every returned field, such as `{"order.tracking": "1Z999"}` | done, if the capability returns values |
 | raises `NotDone` | not done: the state is unchanged |
-| raises `Unclear` or anything else, returns anything else, or never returns because the runtime died | unknown: the attempt stays open |
+| raises `Unclear` or anything else, returns `False`, or never returns because the runtime died | unknown: the attempt stays open |
+| returns anything else | unknown, or done without its value if the capability returns values (see below) |
+
+**Returned values** ([§3.7](#37-returned-values)). Each value MUST have the type of its field and MUST NOT be null. Other names in the mapping are ignored. If a value is missing or has the wrong type, or the handler returns anything that is not a mapping (other than `False`), the step is **done without its value**. It cannot be recorded, so the attempt stays open and is settled like an unknown outcome, with one difference: from then on, in this run and later ones, "not done" from `check` or from a repeat is not believed. Only a person can still settle it as not done.
 
 If a process started by the handler is still running after anything but done, nothing can be concluded yet, not even from `NotDone`: the run raises `Busy` and the attempt stays open.
 
 **Settling an unknown outcome.** This happens as soon as the outcome is unknown, or at the start of the next `run_with_handlers` if the last one died:
 
-1. If the handler has a `check`, call it. Only the answers done and not done settle the attempt.
+1. If the handler has a `check`, call it. Only the answers done and not done settle the attempt. If the capability returns values, `check` answers done by returning them; a plain done shows that the step happened, but not its value.
 2. Otherwise, if the handler is `idempotent`, perform it once more with the same key. Done settles the attempt. Any other result, **including `NotDone`**, does not, because it says nothing about the earlier try; `check` is then asked once more.
-3. Otherwise raise `Unsettled`. The attempt stays open until `resolve(journal, attempt_id, outcome)` closes it, once a person has found out what happened.
+3. Otherwise raise `Unsettled`. The attempt stays open until `resolve(journal, attempt_id, outcome, returned)` closes it, once a person has found out what happened and what was returned.
 
 A step that is not `idempotent` is therefore never performed again unless it is known not to have happened. An attempt that was not done is never reopened; trying the action again is a new attempt with a new key.
 
@@ -546,7 +550,7 @@ A TOML file with one table per capability, each either `record_only = true` or:
 
 Anything else in the file is an error. It is only used when named with `--handlers`, and can run any command, so it needs the same trust as a program.
 
-Commands run in the directory of the handlers file. They get a JSON object on standard input with `key`, `capability`, `bindings`, `records` and `changes`, and the key again in the environment variable `INTENT_KEY`.
+Commands run in the directory of the handlers file. They get a JSON object on standard input with `key`, `capability`, `bindings`, `records`, `changes` and `returns` (a list such as `["order.tracking"]`), and the key again in the environment variable `INTENT_KEY`.
 
 | The command | Outcome |
 |---|---|
@@ -556,11 +560,12 @@ Commands run in the directory of the handlers file. They get a JSON object on st
 | is ended by a signal, or stopped because it took too long | unknown |
 
 - A command that takes too long is asked to stop (`SIGTERM`), then killed 5 seconds later, together with the processes it started. Interrupting Intent with Ctrl-C does the same, and leaves the attempt open.
-- `check` MUST print `done` or `not-done` and exit with code 0. Anything else settles nothing. An exit code alone is not enough, because a script that merely breaks also exits with a code such as 1.
+- If the capability returns values, the command MUST print them on standard output as one JSON object, such as `{"order.tracking": "1Z999"}`, and nothing else. Messages go to standard error.
+- `check` MUST print `done` or `not-done` and exit with code 0. If the capability returns values, they follow on the same line: `done {"order.tracking": "1Z999"}`. Anything else settles nothing. An exit code alone is not enough, because a script that merely breaks also exits with a code such as 1.
 - What the command prints is not shown. After anything but done, the last part of it (up to 4,096 characters, with the reason) is kept in the attempt. It can contain secrets.
 - The command inherits the lock, so a program it leaves running keeps the database `Busy`. To leave one running on purpose, close the file descriptor in `INTENT_LOCK_FD` for it.
 
-`intent attempts` lists all attempts; the `outcome` of an open one is `null`. `intent resolve ID done` or `intent resolve ID not-done` settles an open one. A run that stops with `Unsettled` exits with code 3, and with 1 for any other error. The result of `intent run` lists steps that were not done under `failed`, even if it found another way.
+`intent attempts` lists all attempts; the `outcome` of an open one is `null`. `intent resolve ID done` or `intent resolve ID not-done` settles an open one. Values are given as `--value order.tracking=1Z999`, once for each. A run that stops with `Unsettled` exits with code 3, and with 1 for any other error. The result of `intent run` lists steps that were not done under `failed`, even if it found another way.
 
 ### 9.5 Analysis
 
@@ -624,7 +629,7 @@ Out of scope for v0.3 (see also the [README](README.md#limits)): entity creation
 |---|---|
 | §2.3, §3.3, §3.4 | `test_unreferenceable_names_are_rejected` |
 | §3.1 | `test_whitespace_in_headers_is_flexible` |
-| §3.7 | `ReturnedValueTests` |
+| §3.7 | `ReturnedValueTests` in `tests/test_runtime.py` and `tests/test_effects.py`, `ReturnedValueCrashTests` |
 | §4.1, §5 | `test_parser_resolves_unknown_bindings_and_disallows_code_execution`, `test_errors_report_the_offending_line` |
 | §4.2 | `test_implies_call_form_matches_infix_form` |
 | §5.1–§5.3 | `test_expressions_are_statically_typed`, `test_enum_constants_are_scoped_to_their_enum` |

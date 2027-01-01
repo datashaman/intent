@@ -14,7 +14,7 @@ from intent_runtime.effects import Busy, Unsettled, run_with_handlers
 from intent_runtime.language import DomainError
 from intent_runtime.runtime import Blocked, Outcome
 
-from .test_effects import EffectsTestCase
+from .test_effects import EffectsTestCase, ReturnsTestCase
 from .test_runtime import ROOT
 
 
@@ -176,6 +176,82 @@ class CommandTests(CommandsTestCase):
         self.script("lost", "record(); sys.exit(1)")
         self.run_reserve('command = ["./lost"]\nretries = 5', Unsettled)
         self.assertEqual(len(self.world()), 1)
+
+
+class ReturnedValueCommandTests(ReturnsTestCase, CommandsTestCase):
+    """Reservations return order.confirmation, an int."""
+
+    def test_values_are_printed_as_json(self):
+        self.script("work", "print('working', file=sys.stderr); print(json.dumps({r: 7 for r in step['returns']}))")
+        journal, attempt = self.run_reserve('command = ["./work"]')
+        self.assertEqual(journal.snapshot()[1]["Order"]["A-small"]["confirmation"], 7)
+        self.assertEqual(attempt.settled_by, "handler")
+
+    def test_unusable_output_leaves_the_step_open(self):
+        for body, reason in (
+            ("", "is missing: got '' instead of named values"),
+            ("print('booking...'); print(json.dumps({'order.confirmation': 7}))", "is missing: got 'booking..."),
+            ("print('[7]')", "is missing: got [7] instead of named values"),
+            ("print('[' * 100_000)", "is missing: got '[[["),
+            ("print(json.dumps({'order.confirmation': 7.5}))", "is 7.5, not int"),
+        ):
+            with self.subTest(body):
+                self.script("work", body)
+                _, attempt = self.run_reserve('command = ["./work"]', Unsettled)
+                self.assertIn(f"the step was done, but order.confirmation {reason}", attempt.error)
+                self.assertLess(len(attempt.error), 500)
+
+    def test_a_failure_shows_either_kind_of_output(self):
+        for body in ("print('sold out')", "print('{}'); print('sold out', file=sys.stderr)"):
+            with self.subTest(body):
+                self.script("work", body + "; sys.exit(4)")
+                _, attempt = self.run_reserve('command = ["./work"]\nfailure = "not-done"', Blocked)
+                self.assertEqual(attempt.error, "exit code 4: sold out")
+
+    def test_check_prints_values_after_done(self):
+        self.script("work", "sys.exit(1)")
+        for answer, lacks_value in (
+            ('done {"order.confirmation": 7}', None),
+            ("done", True),
+            ("done 7", True),
+            ("done {oops", True),
+            ('done {"order.confirmation": "7"}', True),
+            ('{"order.confirmation": 7}', False),
+            ('not-done {"order.confirmation": 7}', False),
+        ):
+            with self.subTest(answer):
+                self.script("look", f"print({answer!r})")
+                error = None if lacks_value is None else Unsettled
+                journal, attempt = self.run_reserve('command = ["./work"]\ncheck = ["./look"]', error)
+                if error:
+                    self.assertEqual(attempt.lacks_value, lacks_value)
+                else:
+                    self.assertEqual(journal.snapshot()[1]["Order"]["A-small"]["confirmation"], 7)
+
+    def test_resolving_with_a_value_from_the_command_line(self):
+        spec, seed = self.directory / "returns.intent", self.directory / "returns.seed.json"
+        spec.write_text(self.source)
+        seed.write_text(json.dumps(self.seed))
+        self.load('command = ["./work"]')
+        self.script("work", "")
+
+        def intent(*args, code=0):
+            command = [sys.executable, "-m", "intent_runtime", "--spec", str(spec), "--db", str(self.db), *args]
+            done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, code, done.stderr)
+            return json.loads(done.stdout) if code == 0 else done.stderr
+
+        stopped = intent("run", "reserve_orders", "--handlers", str(self.file), code=3)
+        self.assertIn("intent resolve 1 done --value order.confirmation=... (or not-done)", stopped)
+        for value, message in (
+            ("order.confirmation", "must look like order.tracking=1Z999"),
+            ("order.confirmation=seven", "--value order.confirmation must be int?, not seven"),
+            ("order.tracking=x", "does not return order.tracking"),
+        ):
+            self.assertIn(message, intent("resolve", "1", "done", "--value", value, code=1))
+        self.assertIn("order.confirmation is missing", intent("resolve", "1", "done", code=1))
+        intent("resolve", "1", "done", "--value", "order.confirmation=42")
+        self.assertIn(42, [order["confirmation"] for order in intent("status")["state"]["Order"].values()])
 
 
 class HandlersFileTests(CommandsTestCase):
