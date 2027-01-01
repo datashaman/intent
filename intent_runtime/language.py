@@ -13,6 +13,7 @@ import tokenize
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from typing import Any
 
 State = dict[str, dict[str, dict[str, Any]]]
@@ -66,6 +67,9 @@ class Effect:
     operator: str
     expression: ast.expr
     line: int = 0
+    # The real value comes from a handler. ``expression`` is then a stand-in for the planner, which no rule can
+    # tell from the real value (see Checker.returned). It must never be recorded.
+    returned: bool = False
 
 
 @dataclass
@@ -75,6 +79,10 @@ class Capability:
     requires: list[ast.expr] = field(default_factory=list)
     effects: list[Effect] = field(default_factory=list)
     event: str = ""
+
+    @property
+    def returns(self) -> list[str]:
+        return [effect.target for effect in self.effects if effect.returned]
 
 
 @dataclass
@@ -306,12 +314,36 @@ def declare(domain: Domain, checker: Checker, checks: list, head: str, number: i
                 effect = Effect(f"{alias}.{target}", operator, expression(rhs, line_number), line_number)
                 require(all(e.target != effect.target for e in cap.effects), f"Duplicate effect target {effect.target}")
                 cap.effects.append(effect)
+            elif found := re.fullmatch(rf"returns\s+({NAME})\s*\.\s*({NAME})", line):
+                target = ".".join(found.groups())
+                require(all(e.target != target for e in cap.effects), f"Duplicate effect target {target}")
+                # The field's type may not be declared yet, so the stand-in is filled in by resolve_returns.
+                cap.effects.append(Effect(target, "=", ast.Constant(None), line_number, returned=True))
             else:
                 raise DomainError(f"Invalid capability clause: {line}")
-    require(cap.effects, f"Capability {name} needs at least one set effect")
+    require(cap.effects, f"Capability {name} needs at least one set or returns clause")
     require(cap.event, f"Capability {name} needs an emits clause")
     domain.capabilities[name] = cap
+    checks.append((number, lambda: resolve_returns(domain, cap)))
     checks.append((number, lambda: checker.capability(cap)))
+
+
+def resolve_returns(domain: Domain, cap: Capability) -> None:
+    """Check what a capability returns, and give the planner a stand-in of the right type for it."""
+    for i, effect in enumerate(cap.effects):
+        alias, name = effect.target.split(".")
+        t = domain.entities.get(cap.parameters.get(alias, ""), {}).get(name)
+        if not effect.returned or t is None:  # an unknown target is reported by the checker
+            continue
+        with at_line(effect.line):
+            require(t.kind != "ref", f"Cannot return {effect.target}: a returned reference might not exist")
+            require(t.nullable, f"Cannot return {effect.target}: it must be nullable ({describe(t)}?)")
+        stand_in = (
+            ast.Name(t.values[0], ast.Load())
+            if t.kind == "enum"
+            else ast.Constant({"int": 0, "str": "(not returned yet)", "bool": False}[t.kind])
+        )
+        cap.effects[i] = replace(effect, expression=stand_in)
 
 
 def declare_entity(domain: Domain, checks: list, name: str, body: list[Row]) -> None:
@@ -417,6 +449,18 @@ class Checker:
     def __init__(self, domain: Domain):
         self.domain = domain
 
+    @cached_property  # first used once every declaration is known
+    def returned(self) -> set[tuple[str, str]]:
+        """Fields (entity, name) that some capability returns. Their real value only arrives after a real step,
+        too late to reject it. So rules may ask whether it is there, but not what it is: then no value can
+        break a rule or change a plan."""
+        return {
+            (cap.parameters[alias], name)
+            for cap in self.domain.capabilities.values()
+            for alias, name in (target.split(".") for target in cap.returns)
+            if alias in cap.parameters
+        }
+
     def predicate(self, node: ast.expr) -> None:
         self.boolean(node, {}, frozenset())
 
@@ -435,6 +479,11 @@ class Checker:
                 fields = self.domain.entities[cap.parameters[alias]]
                 require(name in fields, f"Unknown or immutable effect target: {effect.target}")
                 target = fields[name]
+                if (cap.parameters[alias], name) in self.returned and not effect.returned:
+                    require(
+                        effect.operator == "=" and is_null(effect.expression),
+                        f"{effect.target} is returned by a real step; it can only be set to null",
+                    )
                 value = self.type(effect.expression, cap.parameters, known)
                 if effect.operator == "=":
                     require(
@@ -478,14 +527,12 @@ class Checker:
             require(node.id in self.domain.constants, f"Unknown constant: {node.id}")
             return Field("const", values=(node.id,))
         if isinstance(node, ast.Attribute):
-            alias = node.value.id
-            require(alias in scope, f"Unknown binding: {alias}")
-            if node.attr == "id":
-                return Field("ref", values=(scope[alias],))
-            fields = self.domain.entities[scope[alias]]
-            require(node.attr in fields, f"Unknown field: {alias}.{node.attr}")
-            t = fields[node.attr]
-            return replace(t, nullable=False) if (alias, node.attr) in known else t
+            t = self.field(node, scope, known)
+            require(
+                (scope[node.value.id], node.attr) not in self.returned,
+                f"{ast.unparse(node)} is returned by a real step; it can only be compared with null",
+            )
+            return t
         if isinstance(node, ast.BoolOp):
             proven: Known = frozenset()
             for value in node.values:
@@ -504,6 +551,13 @@ class Checker:
                 self.integer(side, self.type(side, scope, known))
             return INT
         if isinstance(node, ast.Compare):
+            if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+                sides = (node.left, node.comparators[0])
+                for side, other in (sides, sides[::-1]):
+                    if isinstance(side, ast.Attribute) and is_null(other):
+                        t = self.field(side, scope, known)  # allowed even for returned fields
+                        require(comparable(t, NULL), f"Cannot compare {describe(t)} with null: {ast.unparse(node)}")
+                        return BOOL
             left, left_type = node.left, self.type(node.left, scope, known)
             for op, right in zip(node.ops, node.comparators, strict=True):
                 require(not isinstance(op, ast.In), "Membership is only valid in a quantifier binder")
@@ -540,6 +594,16 @@ class Checker:
             self.boolean(node.args[1], inner, known)
             return BOOL
         raise DomainError(f"Unsupported expression: {type(node).__name__}")
+
+    def field(self, node: ast.Attribute, scope: dict[str, str], known: Known) -> Field:
+        alias = node.value.id
+        require(alias in scope, f"Unknown binding: {alias}")
+        if node.attr == "id":
+            return Field("ref", values=(scope[alias],))
+        fields = self.domain.entities[scope[alias]]
+        require(node.attr in fields, f"Unknown field: {alias}.{node.attr}")
+        t = fields[node.attr]
+        return replace(t, nullable=False) if (alias, node.attr) in known else t
 
 
 # ---------------------------------------------------------------- evaluation

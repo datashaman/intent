@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from intent_runtime.effects import RECORD_ONLY, Handler, run_with_handlers
 from intent_runtime.language import DomainError, Rejected, evaluate, expression, parse
 from intent_runtime.runtime import (
     SOLVERS,
@@ -798,6 +799,212 @@ class SolverFallbackTests(unittest.TestCase):
             plan(domain, seed, "roster_filled", solver="magic")
         with self.assertRaisesRegex(DomainError, "Time limit"):
             plan(domain, seed, "roster_filled", solver="clingo", time_limit=0)
+
+
+class ReturnedValueTests(unittest.TestCase):
+    """SPEC 3.7: rules can tell whether a returned value is there, but not what it is."""
+
+    SPEC = """domain parcels
+entity Order:
+    status: enum(packed, shipped)
+    tracking: str?
+    weight: int?
+    note: str?
+    previous: ref(Order)?
+capability ship(order: Order):
+    requires order.status == packed
+    set order.status = shipped
+    returns order.tracking
+    emits Shipped
+invariant shipped_orders_can_be_tracked:
+    forall order in Order:
+        order.status == shipped implies order.tracking != null
+objective all_shipped:
+    ensure forall order in Order:
+        order.status == shipped
+"""
+
+    def state(self, **orders):
+        empty = {"status": "packed", "tracking": None, "weight": None, "note": None, "previous": None}
+        return {"Order": {name: {**empty, **order} for name, order in orders.items()}}
+
+    def test_planning_works_without_knowing_the_value(self):
+        domain = parse(self.SPEC)
+        self.assertEqual(domain.capabilities["ship"].returns, ["order.tracking"])
+        found = plan(domain, self.state(a={}, b={}), "all_shipped")
+        self.assertEqual([str(a) for a in found.actions], ["ship(order=a)", "ship(order=b)"])
+        self.assertEqual(analyse(domain, self.state(a={}), "all_shipped").classification, "forced")
+
+    def test_every_allowed_type_has_a_stand_in(self):
+        for kind in ("int", "str", "bool", "enum(x, y)"):
+            with self.subTest(kind):
+                domain = parse(self.SPEC.replace("tracking: str?", f"tracking: {kind}?"))
+                self.assertEqual(len(plan(domain, self.state(a={}), "all_shipped").actions), 1)
+
+    def test_what_can_be_returned(self):
+        clause = "    returns order.tracking\n"
+        for change, message in (
+            (("    tracking: str?", "    tracking: str"), r"Line 11: .*must be nullable \(str\?\)"),
+            ((clause, clause + "    returns order.previous\n"), "Line 12: .*a returned reference might not exist"),
+            ((clause, clause + "    returns order.id\n"), "Line 12: Unknown or immutable effect target: order.id"),
+            ((clause, clause + "    returns parcel.note\n"), "Line 12: Unknown binding: parcel"),
+            ((clause, clause + clause), "Line 12: Duplicate effect target order.tracking"),
+            ((clause, clause + "    set order.tracking = null\n"), "Line 12: Duplicate effect target"),
+            ((clause, "    returns tracking\n"), "Line 11: Invalid capability clause"),
+        ):
+            with self.subTest(change), self.assertRaisesRegex(DomainError, message):
+                parse(self.SPEC.replace(*change))
+        only = self.SPEC.replace("    set order.status = shipped\n", "")
+        self.assertEqual(len(parse(only).capabilities["ship"].effects), 1)
+
+    def test_rules_cannot_read_the_value(self):
+        for read in (
+            "o.tracking == 'x'",
+            "o.tracking != o.note",
+            "o.note == o.tracking",
+            "o.tracking == o.tracking",
+            "o.tracking == null == o.note",
+            "o.weight > 3",
+            "o.weight + 1 == 2",
+            "o.tracking == null or o.tracking == 'x'",
+            "o.tracking != null and o.weight != null and o.weight > 3",
+            "exists(p in Order, p.tracking == o.tracking)",
+            "sum_where(p in Order, p.weight, p.weight != null) > 1",
+            "sum_where(p in Order, 1, p.tracking == 'x') > 1",
+        ):
+            returns = self.SPEC.replace("returns order.tracking", "returns order.tracking\n    returns order.weight")
+            with self.subTest(read):
+                for kind, start in (("invariant", ""), ("evaluation", ""), ("objective", "ensure ")):
+                    with self.assertRaisesRegex(DomainError, "can only be compared with null"):
+                        parse(returns + f"{kind} reads:\n    {start}forall o in Order:\n        {read}\n")
+                with self.assertRaisesRegex(DomainError, "can only be compared with null"):
+                    parse(
+                        returns + f"capability c(o: Order):\n    requires {read}\n    set o.note = 'x'\n    emits E\n"
+                    )
+        # It does not matter that the capability that returns it is declared later, or where the value would go.
+        early = self.SPEC.replace(
+            "capability ship", "capability copy(a: Order):\n    set a.note = {}\n    emits C\n{}", 1
+        )
+        with self.assertRaisesRegex(DomainError, "Line 9: a.tracking .* can only be compared with null"):
+            parse(early.format("a.tracking", "capability ship"))
+        for clause in ("a.tracking = 'made up'", "a.tracking = a.note", "a.weight += 1"):
+            source = self.SPEC.replace("returns order.tracking", "returns order.tracking\n    returns order.weight")
+            source += f"capability c(a: Order):\n    requires a.weight != null\n    set {clause}\n    emits E\n"
+            with self.subTest(clause), self.assertRaisesRegex(DomainError, "can only be set to null"):
+                parse(source)
+
+    def test_rules_can_ask_whether_the_value_is_there(self):
+        source = (
+            self.SPEC
+            + """capability cancel(order: Order):
+    requires null != order.tracking
+    set order.tracking = null
+    set order.status = packed
+    emits Cancelled
+evaluation some_tracked:
+    exists(o in Order, not (o.tracking == null) and o.status == shipped)
+objective none_tracked:
+    ensure sum_where(o in Order, 1, o.tracking != null) == 0
+"""
+        )
+        domain = parse(source)
+        found = plan(domain, self.state(a={"status": "shipped", "tracking": "1Z999"}), "none_tracked")
+        self.assertEqual([str(a) for a in found.actions], ["cancel(order=a)"])
+
+    def test_a_stand_in_is_never_recorded(self):
+        source = (
+            self.SPEC
+            + """capability weigh(order: Order):
+    requires order.note == null
+    set order.note = 'weighed'
+    emits Weighed
+objective weighed_and_shipped:
+    ensure forall order in Order:
+        order.status == shipped and order.note != null
+"""
+        )
+        source = source.replace(
+            "    set order.status = shipped\n", "    requires order.note != null\n    set order.status = shipped\n"
+        )
+        domain, seed = parse(source), self.state(a={})
+        ship, weigh = action("ship", order="a"), action("weigh", order="a")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            Journal(Path(directory) / "db", source, domain, seed) as journal,
+        ):
+            # Weighing comes first and could be recorded, but the run is refused before that.
+            with self.assertRaisesRegex(DomainError, r"ship\(order=a\) returns order.tracking, which only a real"):
+                run(journal, "weighed_and_shipped")
+            self.assertEqual(journal.snapshot(), (0, seed))
+            self.assertEqual(journal.commit(weigh, 0), 1)  # actions that return nothing still work
+            for record_only in (False, True):
+                with self.assertRaisesRegex(DomainError, "only a real step can provide"):
+                    journal.commit(ship, 1, record_only=record_only)
+            journal.allow_real_steps()
+            with self.assertRaisesRegex(DomainError, "only a real step can provide"):
+                journal.start(ship, 1)
+            handlers = {"ship": Handler(lambda step: None), "weigh": RECORD_ONLY}
+            with self.assertRaisesRegex(DomainError, "cannot return values yet, which is needed for: ship"):
+                run_with_handlers(journal, "weighed_and_shipped", handlers)
+            self.assertEqual((journal.snapshot()[0], journal.attempts()), (1, []))
+
+    def test_fields_that_only_get_returned_values_are_a_fill_domain(self):
+        source = self.SPEC.replace("    requires order.status == packed\n    set order.status = shipped\n", "")
+        source = source.replace("    returns", "    requires order.tracking == null\n    returns")
+        source = source.replace("        order.status == shipped\n", "        order.tracking != null\n")
+        domain, state = parse(source), self.state(a={}, b={"tracking": "1Z999"}, c={})
+        for solver in SOLVERS if importlib.util.find_spec("clingo") else SOLVERS[:1]:
+            with self.subTest(solver):
+                found = plan(domain, state, "all_shipped", solver=solver)
+                self.assertEqual([str(a) for a in found.actions], ["ship(order=a)", "ship(order=c)"])
+                self.assertEqual(found.method, "clingo" if solver == "clingo" else "fill-order")
+
+    def puzzle(self, rng):
+        """Like IndependenceTests.switches, with two switches (a, b) and two returned values (r, q)."""
+
+        def literal(alias, but=""):
+            name = rng.choice([f for f in "abrq" if f != but])
+            if name in "ab":
+                return f"{rng.choice(['', 'not '])}{alias}.{name}"
+            return f"{alias}.{name} {rng.choice(['==', '!='])} null"
+
+        lines = ["domain d", "entity S:", "    a: bool", "    b: bool", "    r: int?", "    q: str?"]
+        effects = [f"set s.{f} = {v}" for f in "ab" for v in ("true", "false")]
+        effects += [f"{clause} s.{f}{end}" for f in "rq" for clause, end in (("returns", ""), ("set", " = null"))]
+        for i, effect in enumerate(effects):
+            if i % 2 and rng.random() < 0.5 or effect in ("returns s.r", "returns s.q") and rng.random() < 0.1:
+                continue
+            lines.append(f"capability c{i}(s: S, o: S):")
+            but = effect.split("s.")[1][0]
+            lines += [f"    requires {literal(rng.choice('so'), but)}" for _ in range(rng.choice([0, 1, 1, 2]))]
+            lines += [f"    {effect}", "    emits E"]
+        for i in range(rng.randint(0, 3)):
+            lines += [f"invariant i{i}:", "    forall s in S:", f"        {literal('s')} implies {literal('s')}"]
+        goal = " and ".join(literal("s") for _ in range(rng.randint(2, 3)))
+        return "\n".join([*lines, "objective o:", "    ensure forall s in S:", f"        {goal}"])
+
+    def test_no_returned_value_can_break_a_rule_or_change_a_plan(self):
+        rng, returned = random.Random(0), 0
+        while returned < 150:
+            source = self.puzzle(rng)
+            try:
+                domain = parse(source)
+                empty = {"a": False, "b": False, "r": None, "q": None}
+                state = {"S": {name: {**empty} for name in "xy"[: rng.choice([1, 2])]}}
+                steps = plan(domain, state, "o").actions
+            except DomainError:  # a rule checks the same field twice, the start is illegal, or there is no plan
+                continue
+            for left in range(len(steps), 0, -1):
+                step = steps[len(steps) - left]
+                state, changes = transition(domain, state, step)
+                for target in domain.capabilities[step.capability].returns:
+                    name = target.split(".")[1]
+                    self.assertIsNotNone(next(c["after"] for c in changes if c["field"] == name))
+                    real = rng.randint(-9, 9) if name == "r" else rng.choice(["", "1Z999", "(not returned yet)"])
+                    state["S"][dict(step.bindings)["s"]][name] = real
+                    returned += 1
+                validate_state(domain, state)
+                self.assertEqual(len(plan(domain, state, "o").actions), left - 1, source)
 
 
 class IndependenceTests(unittest.TestCase):

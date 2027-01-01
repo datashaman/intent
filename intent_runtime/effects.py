@@ -89,6 +89,8 @@ def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, H
     missing, unknown = sorted(capabilities - set(handlers)), sorted(set(handlers) - capabilities)
     require(not missing, f"No handler for: {', '.join(missing)}")
     require(not unknown, f"Handlers for unknown capabilities: {', '.join(unknown)}")
+    returning = sorted(name for name in capabilities if journal.domain.capabilities[name].returns)
+    require(not returning, f"Handlers cannot return values yet, which is needed for: {', '.join(returning)}")
     with Lock(journal) as lock:
         journal.allow_real_steps()
 

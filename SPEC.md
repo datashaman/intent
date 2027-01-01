@@ -57,7 +57,7 @@ The following have fixed meaning and MUST NOT be used as enum values: `true`, `f
 
 Expressions are tokenized as Python, so a Python keyword (`and`, `not`, `in`, `if`, `class`, `True`, `None`, …) could never be referenced in one. Python keywords therefore MUST NOT be used as entity names, field names, parameter names or enum values.
 
-Declaration keywords (`domain`, `entity`, `capability`, `invariant`, `objective`, `evaluation`) and clause keywords (`requires`, `set`, `emits`, `ensure`) are recognised by position only.
+Declaration keywords (`domain`, `entity`, `capability`, `invariant`, `objective`, `evaluation`) and clause keywords (`requires`, `set`, `returns`, `emits`, `ensure`) are recognised by position only.
 
 ## 3. Declarations
 
@@ -81,6 +81,7 @@ capability    := "capability" WS NAME WS? "(" param (WS? "," param)* ")" WS? ":"
 param         := WS? NAME WS? ":" WS? NAME WS?
 clause        := "requires" WS expression
                | "set" WS NAME WS? "." WS? NAME WS? ("=" | "+=" | "-=") WS? expression
+               | "returns" WS NAME WS? "." WS? NAME
                | "emits" WS NAME
 
 invariant     := "invariant" WS NAME WS? ":" NEWLINE  predicate_block
@@ -134,9 +135,10 @@ capability reserve(order: Order, stock: Stock):
 
 - **Parameters** bind an alias to an entity type. There MUST be at least one, since effects can only write to parameters. Aliases MUST be unique within the capability and MUST NOT be Python keywords. The same entity type MAY appear more than once.
 - **`requires`** clauses (zero or more) are boolean preconditions over the parameters.
-- **`set`** clauses (one or more) are effects. The target MUST be `alias.field` where `alias` is a parameter and `field` is a declared field of its entity; `id` is not assignable. No two effects in one capability MAY name the same `alias.field`.
+- **`set`** clauses are effects. A capability MUST have at least one `set` or `returns` clause. The target MUST be `alias.field` where `alias` is a parameter and `field` is a declared field of its entity; `id` is not assignable. No two effects in one capability MAY name the same `alias.field`.
   - `=` assigns the value of the expression, which MUST be assignable to the field ([§5.3](#53-assignability)).
   - `+=` / `-=` add to / subtract from the current integer value. The target MUST be an `int` field that is non-null, either because it is not nullable or because an earlier `requires` clause guards it ([§5.4](#54-null-guards)).
+- **`returns alias.field`** is an effect whose value comes from a real step ([§3.7](#37-returned-values)).
 - **`emits`** (exactly one) names the event recorded when the transition is committed.
 - Clauses MAY appear in any order; `requires` clauses are evaluated in source order ([§8](#8-transitions)).
 - Capability names MUST be unique.
@@ -161,6 +163,27 @@ invariant matching_stock:
 ```
 
 `forall x in E:` followed by body `P` means exactly `forall(x in E, P)`, and likewise for `exists`. Block quantifiers nest; every line after a header MUST be indented more than that header. A block ends in exactly one expression line. An expression cannot span several lines.
+
+### 3.7 Returned values
+
+*New since v0.3. Handlers can't return values yet, so for now a capability with `returns` can be planned and analysed, but not run.*
+
+```text
+capability ship(order: Order):
+    requires order.status == packed
+    set order.status = shipped
+    returns order.tracking
+    emits OrderShipped
+```
+
+`returns` says that a real step produces the value of a field. It is not known until the step has happened, and by then it is too late to reject it. So rules can tell whether the value is there, but not what it is:
+
+- The target MUST be a nullable field of a parameter, of type `int`, `str`, `bool` or `enum`. It MUST NOT be a `ref`, because a returned reference might not exist. The same field MUST NOT also be the target of another effect of the capability.
+- A field that any capability returns is a **returned field** everywhere in the specification. Expressions MUST NOT use it except directly in `alias.field == null` or `alias.field != null` (or with `null` first). Other capabilities MUST NOT assign it anything but `null`.
+
+For planning and analysis, a returned field is set to an arbitrary non-null **stand-in** of the right type. No expression can tell the stand-in from the real value, so the real value cannot break an invariant, make a precondition false, or change whether a plan exists or how long it is.
+
+A stand-in is never recorded. An action that returns a value cannot be committed without a real step; `run` checks this before it commits anything from a plan.
 
 ## 4. Expressions
 
@@ -221,7 +244,7 @@ A specification is rejected when it is parsed (`DomainError`) unless all of the 
 4. Every `alias.field` refers to a binding in scope, and `field` is `id` or a declared field of that binding's entity.
 5. `forall` and `exists` take exactly 2 arguments, `sum_where` exactly 3, `implies` exactly 2.
 6. Every binder names a declared entity and does not shadow.
-7. Effect targets satisfy [§3.4](#34-capability).
+7. Effect targets satisfy [§3.4](#34-capability), and returned fields are used only as [§3.7](#37-returned-values) allows.
 8. Every expression is well typed ([§5.1](#51-types)–[§5.4](#54-null-guards)).
 
 Errors are reported as `Line N: message`, where `N` is the line holding the offending field, clause or expression.
@@ -377,6 +400,7 @@ Applying an action to a valid state `S`:
 3. Each effect is evaluated against **`S`** (the pre-state), never against partly updated state, in source order:
    - If two effects resolve to the same `(entity, id, field)` — possible when two parameters are bound to the same record — → `Rejected`.
    - `=`: the new value is the value of the expression.
+   - `returns`: the new value is a stand-in ([§3.7](#37-returned-values)).
    - `+=` / `-=`: the current value and the expression value MUST both be integers; the new value is their sum / difference.
 4. All new values are applied together to a copy of `S`, giving `S'`. `S` itself is never modified.
 5. `S'` is validated ([§6.3](#63-state-validity)). Failure raises as described there.
@@ -453,7 +477,7 @@ Rules:
 
 - The specification hash is SHA-256 of the **exact source text**, so whitespace and comment edits count as a different specification.
 - On first open, the seed is validated and stored at revision `0`. On later opens the seed is ignored, and the stored hash MUST match the specification (otherwise `DomainError`).
-- `commit(action, expected_revision)` runs in one `BEGIN IMMEDIATE` transaction. It re-reads the state, requires its revision to equal `expected_revision` (otherwise `Conflict`), applies the action ([§8](#8-transitions)), and writes the new state at `revision + 1` together with its event. On any failure nothing is written.
+- `commit(action, expected_revision)` runs in one `BEGIN IMMEDIATE` transaction. It re-reads the state, requires its revision to equal `expected_revision` (otherwise `Conflict`), applies the action ([§8](#8-transitions)), and writes the new state at `revision + 1` together with its event. On any failure nothing is written. An action that returns a value is refused ([§3.7](#37-returned-values)).
 
 ### 9.3 Running an objective
 
@@ -600,6 +624,7 @@ Out of scope for v0.3 (see also the [README](README.md#limits)): entity creation
 |---|---|
 | §2.3, §3.3, §3.4 | `test_unreferenceable_names_are_rejected` |
 | §3.1 | `test_whitespace_in_headers_is_flexible` |
+| §3.7 | `ReturnedValueTests` |
 | §4.1, §5 | `test_parser_resolves_unknown_bindings_and_disallows_code_execution`, `test_errors_report_the_offending_line` |
 | §4.2 | `test_implies_call_form_matches_infix_form` |
 | §5.1–§5.3 | `test_expressions_are_statically_typed`, `test_enum_constants_are_scoped_to_their_enum` |

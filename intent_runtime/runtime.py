@@ -10,7 +10,7 @@ import json
 import sqlite3
 import uuid
 from collections import deque
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -588,6 +588,7 @@ class Journal:
     def _apply(self, action: Action, expected_revision: int) -> int:
         """Write the action's new state and event. Only call this inside a transaction."""
         new_state, changes = transition(self.domain, self._check_revision(expected_revision), action)
+        self.require_no_returns([action])  # the new state holds stand-ins for what it returns
         revision = expected_revision + 1
         self.connection.execute(
             "UPDATE runtime_state SET revision=?, state=? WHERE singleton=1", (revision, canonical(new_state))
@@ -615,6 +616,12 @@ class Journal:
             )
             return self._apply(action, expected_revision)
 
+    def require_no_returns(self, actions: Iterable[Action]) -> None:
+        """Refuse actions that return a value: recording one without a real step would mean making it up."""
+        for action in actions:
+            returns = self.domain.capabilities[action.capability].returns
+            require(not returns, f"{action} returns {', '.join(returns)}, which only a real step can provide")
+
     def has_real_steps(self) -> bool:
         """Whether this database has ever been run with handlers."""
         query = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'"
@@ -632,6 +639,7 @@ class Journal:
         """Record that a real step is about to start. The action must be legal."""
         with self._transaction():
             transition(self.domain, self._check_revision(expected_revision), action)
+            self.require_no_returns([action])
             self.connection.execute(
                 "INSERT INTO attempts(key,revision,capability,bindings,command) VALUES (?,?,?,?,?)",
                 (
@@ -736,7 +744,6 @@ def run(
     ruled out for the rest of this run and the planner looks for another way; if there is none, this raises
     Blocked.
     """
-    execute = execute or journal.commit
     committed = []
     conflicts = 0
     failures: dict[Action, StepFailed] = {}
@@ -755,9 +762,11 @@ def run(
             raise Blocked(f"No legal plan without the steps that failed:{reasons}", failures.values()) from exc
         if not proposed.actions:
             return committed
+        if execute is None:  # before recording anything, not halfway
+            journal.require_no_returns(proposed.actions)
         try:
             for action in proposed.actions:
-                revision = execute(action, revision)
+                revision = (execute or journal.commit)(action, revision)
                 committed.append(action)
         except StepFailed as failure:
             failures[failure.action] = failure
