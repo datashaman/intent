@@ -100,6 +100,8 @@ Some search services only find new things after a while. An empty list then does
 
 *Changed in v0.7.1, after trying GitHub's server:* `"unknown"` is now the default, and `empty = "not-done"` has to be asked for. A new issue took 5 to 10 seconds to appear in GitHub's search. With the old default, a lost answer created the same issue twice. That is too easy to get wrong, and a stop for a person does no harm.
 
+*Added later:* `keep_looking = 30` makes `check` ask again for 30 seconds before it gives up. In the trial, all a person had to do was to wait and run Intent again. The pauses get longer each time, because GitHub only allows ten searches a minute. An empty list only means `"not-done"` at the end of that time.
+
 ## 5. What can still go wrong
 
 - **The key is visible** to anyone who can read the text. It is a random number and says nothing by itself, but it doesn't look nice in a title. A body or description is a better place.

@@ -596,6 +596,7 @@ returns = { "order.tracking" = "shipments.0.number" }
 | `found` | Only in a `check`, and required there unless it has `contains_key`. Where in the answer the list of what it found is |
 | `contains_key` | Only in a `check`. `true` if only what contains the step's key counts; default `false`. *New in v0.7* |
 | `empty` | Only in a `check` with `found`. What an empty list means: `"unknown"` (default), or `"not-done"` if the tool always finds new things at once. *New in v0.7; until v0.7.1, the default was `"not-done"`* |
+| `keep_looking` | Only in a `check`. For how many seconds to ask again while the step can't be found; by default, it asks once. *New since v0.7* |
 
 `timeout`, `failure`, `check`, `idempotent`, `read_only` and `retries` are as in §9.4.1. The timeout covers everything from starting the server. `check` is a command, or a table with the settings above; its `server` may be left out if the step has one. A command can also have such a table as its `check`.
 
@@ -631,6 +632,8 @@ If the server stops or takes too long, the recorded error ends with what it prin
 A **`check`** with `found` first looks at that list. If it is empty, the answer is what `empty` says. With `contains_key`, items that don't have the key anywhere in them are then removed, and a place such as `shipments.0.number` counts only the items that are left. If there is exactly one item now, the answer is done. Anything else settles nothing.
 
 A `check` with `contains_key` and without `found` answers done if the key is anywhere in the structured content or the text of the answer. Otherwise it settles nothing, since the answer may not show everything. It can't have `empty` or `returns`, and MUST NOT send the key to the tool, which might only repeat it.
+
+With `keep_looking`, the tool is called again if `found` is an empty list, if the key is not in the answer or in any item, or if the tool gave an error or no clear answer. There is a pause of 1 second before the second call, and each pause is twice as long as the one before, up to 15 seconds. The last call is at the end of the given time. Only then does an empty list mean what `empty` says. Anything else ends the search at once: a step that was found, and answers that asking again can't change, such as several items or a mistake in the settings.
 
 After the call the server's input is closed. If it does not stop within 2 seconds, it is stopped like a command, with its children.
 

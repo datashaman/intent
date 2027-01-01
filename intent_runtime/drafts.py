@@ -26,7 +26,8 @@ INTRODUCTION = """\
 # - If the capability returns values, say where they are: returns = { "order.tracking" = "number" }.
 # - A tool that changes nothing can be the check of another step. Then found is the list of what it finds. If
 #   that can have other things in it, such as similar ones, add contains_key = true. If the tool always finds
-#   new things at once, add empty = "not-done", so that an empty list means that the step was not done.
+#   new things at once, add empty = "not-done", so that an empty list means that the step was not done. If it
+#   takes a while to find them, add keep_looking = 30, which is in seconds.
 # - Or it can be a step of its own, with read_only = true and no found.
 #
 # The server runs in the directory of the handlers file. The descriptions come from the server, and Intent

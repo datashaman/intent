@@ -8,9 +8,9 @@ import time
 import unittest
 from unittest import mock
 
-from intent_runtime import mcp
+from intent_runtime import mcp, tools
 from intent_runtime.commands import load_handlers
-from intent_runtime.effects import Busy, Unsettled, run_with_handlers
+from intent_runtime.effects import Busy, Unclear, Unsettled, run_with_handlers
 from intent_runtime.language import DomainError
 from intent_runtime.runtime import Blocked, Outcome, achieved
 
@@ -198,6 +198,80 @@ class ToolTests(ToolsTestCase):
                 self.assertIsNone(attempt.outcome)
                 self.reserve(then="stop", check=check)
 
+    def asked(self):
+        """How often the search was asked since the last time we looked."""
+        file = self.directory / "asked"
+        count = len(file.read_text().splitlines()) if file.exists() else 0
+        file.unlink(missing_ok=True)
+        return count
+
+    def test_a_check_can_keep_looking(self):
+        key, patient = "contains_key = true\n", "keep_looking = 60\n"
+        with mock.patch.object(tools, "FIRST_WAIT", 0.01):
+            for check, answer in (
+                (key, "later"),  # first only similar things
+                ("", "listed later"),  # first an empty list
+                (AT_ONCE + "\n", "listed later"),  # which only counts at the end
+                ("", "limited"),  # first an error, because it was asked too often
+            ):
+                with self.subTest(check, answer=answer):
+                    check += patient + f'constants = {{ answer = "{answer}" }}'
+                    journal, attempt = self.reserve(then="stop", check=check)
+                    self.assertEqual({(a.outcome, a.settled_by) for a in journal.attempts()}, {(DONE, "check")})
+                    self.assertEqual(self.asked(), 4)  # three times for the first step
+                    self.assertEqual(len(self.world()), 2)
+
+    def test_a_check_can_keep_looking_in_a_text(self):
+        settings = self.changed('arguments = { reference = "key" }\nfound = "parcels"', "contains_key = true")
+        check = 'keep_looking = 60\nconstants = { answer = "logged later" }'
+        with mock.patch.object(tools, "FIRST_WAIT", 0.01), mock.patch.object(self, "settings", settings):
+            self.reserve(then="stop", check=check)
+        self.assertEqual(self.asked(), 4)
+
+    def test_a_check_does_not_look_forever(self):
+        patient = "keep_looking = 0.5\n"
+        with mock.patch.object(tools, "FIRST_WAIT", 0.1):
+            for check, answer in (("", "list"), ("", "refuse"), ("contains_key = true\n", "others")):
+                with self.subTest(answer):
+                    says = r"could not tell: search .*\. Looked \d times in 0.5 seconds"
+                    check += patient + f'constants = {{ answer = "{answer}" }}'
+                    self.reserve(then="refuse", check=check, error=Unsettled, says=says)
+                    self.assertGreater(self.asked(), 1)
+            _, attempt = self.reserve(then="refuse", check=patient + AT_ONCE, error=Blocked)
+            self.assertEqual((attempt.outcome, attempt.settled_by), (NOT_DONE, "check"))
+            self.assertGreater(self.asked(), 1)
+
+    def test_a_check_does_not_wait_for_nothing(self):
+        patient = "keep_looking = 60\n"
+        clock = mock.Mock(monotonic=time.monotonic, sleep=mock.Mock(side_effect=AssertionError("it waited")))
+        with mock.patch.object(tools, "time", clock):
+            self.reserve(then="stop", check=patient)  # found at once
+            for answer, says in (("renamed", "did not return a list"), ("twice", "search found 2")):
+                check = patient + f'constants = {{ answer = "{answer}" }}'
+                self.reserve(then="stop", check=check, error=Unsettled, says=f"{says}((?!Looked).)*$")
+            check = patient + 'server = ["./missing"]'
+            self.reserve(then="stop", check=check, error=Unsettled, says="could not start ./missing")
+
+    def test_it_looks_less_and_less_often(self):
+        """Some services allow very few searches: GitHub, ten a minute."""
+        for seconds, expected in ((0, []), (0.5, [0.5]), (30, [1, 2, 4, 8, 15]), (60, [1, 2, 4, 8, 15, 15, 15])):
+            clock, waits = [1000.0], []
+
+            def sleep(seconds, clock=clock, waits=waits):
+                waits.append(seconds)
+                clock[0] += seconds
+
+            lookup = mock.Mock(side_effect=Unclear("busy"))
+            lookup.call = lookup
+            look_up = tools.LookUp(lookup, keep_looking=seconds)
+            with (
+                self.subTest(seconds),
+                mock.patch.object(tools, "time", mock.Mock(monotonic=lambda clock=clock: clock[0], sleep=sleep)),
+                self.assertRaisesRegex(Unclear, "^busy" + (f". Looked {len(expected) + 1} times" if expected else "$")),
+            ):
+                look_up(None)
+            self.assertEqual(waits, expected)
+
     def test_errors_leave_out_what_the_server_said_before_the_call(self):
         log = "INFO starting"
         for quirks, options, error, says in (
@@ -378,6 +452,13 @@ class ToolTests(ToolsTestCase):
                 "check: contains_key must be true or false",
             ),
             ('found = "parcels"', 'found = "parcels"\nempty = "done"', "check: empty must be"),
+            ('found = "parcels"', 'found = "parcels"\nkeep_looking = 0', "check: keep_looking must be a number of sec"),
+            (
+                'found = "parcels"',
+                'found = "parcels"\nkeep_looking = "5"',
+                "check: keep_looking must be a number of sec",
+            ),
+            ("[reserve.check]", "keep_looking = 5\n[reserve.check]", "unknown settings: keep_looking"),
             (
                 'found = "parcels"',
                 "contains_key = true",

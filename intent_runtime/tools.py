@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,7 +19,12 @@ from .processes import with_output
 from .runtime import Outcome, Values
 
 SAID_LIMIT = 1000  # characters kept of what a tool says about an error
+FIRST_WAIT, LONGEST_WAIT = 1.0, 15.0  # seconds between two looks. Some services only allow a few a minute
 NOTHING = object()
+
+
+class NotYet(Unclear):
+    """A lookup could not tell, but a later one may."""
 
 
 @dataclass(frozen=True)
@@ -200,34 +206,52 @@ class LookUp:
     lookup: CallTool
     contains_key: bool = False  # only count what has the step's key in it
     empty: Outcome = Outcome.UNKNOWN  # what finding nothing means
+    keep_looking: float = 0.0  # seconds to look again, if a later look may find it
 
     @property
     def needs_key(self) -> bool:
         return self.contains_key or self.lookup.tool.sends_key
 
     def __call__(self, step: Step) -> Outcome | Values:
+        deadline, wait, looks = time.monotonic() + self.keep_looking, FIRST_WAIT, 0
+        while True:
+            last, looks = deadline - time.monotonic() < 0.001, looks + 1
+            try:
+                outcome = self.look(step)
+                if outcome is not Outcome.NOT_DONE or last:
+                    return outcome
+            except NotYet as exc:
+                if last:
+                    tried = f". Looked {looks} times in {self.keep_looking:g} seconds" if looks > 1 else ""
+                    raise Unclear(f"{exc}{tried}") from None
+            time.sleep(max(0.0, min(wait, deadline - time.monotonic())))
+            wait = min(2 * wait, LONGEST_WAIT)
+
+    def look(self, step: Step) -> Outcome | Values:
         tool = self.lookup.tool
         try:
             result = self.lookup.call(step)
         except NotDone as exc:  # the lookup was not done, which says nothing about the step
             raise Unclear(str(exc)) from None
+        except Unclear as exc:  # the tool failed, perhaps because it was asked too often
+            raise NotYet(str(exc)) from None
         if tool.found is None:
             # The answer may be incomplete, so a key that is not in it proves nothing.
             if step.key in text(result) or step.key in json.dumps(result.get("structuredContent")):
                 return Outcome.DONE
-            raise Unclear(f"the key is not in the answer of {tool.name}, which may not show everything")
+            raise NotYet(f"the key is not in the answer of {tool.name}, which may not show everything")
         answer = returned(result)
         found = look_up(answer, tool.found)
         if type(found) is not list:
             raise Unclear(f"{tool.name} did not return a list called {tool.found!r}")
         if not found:
             if self.empty is Outcome.UNKNOWN:
-                raise Unclear(f"{tool.name} found nothing, which may only mean that it is too early")
+                raise NotYet(f"{tool.name} found nothing, which may only mean that it is too early")
             return self.empty
         if self.contains_key:
             found[:] = [item for item in found if step.key in json.dumps(item)]  # the values come from what is left
             if not found:
-                raise Unclear(f"{tool.name} only found things without the key")
+                raise NotYet(f"{tool.name} only found things without the key")
         if len(found) > 1:
             raise Unclear(f"{tool.name} found {len(found)}, so it is not clear which one is from this step")
         return tool.values_from(answer) or Outcome.DONE

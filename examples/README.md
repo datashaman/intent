@@ -223,13 +223,25 @@ If the key is there, the step was done. If not, that proves nothing, because `gi
 
 To search for the key with a tool, use `found` and `contains_key` together. Searches often return things that are only similar, and without `contains_key`, a single one of those would count as done.
 
-If a search finds nothing, that proves nothing either. New issues on GitHub, for example, took 5 to 10 seconds to appear in its search when we tried it. So Intent stops, and running it again a little later often settles the step. Only add `empty = "not-done"` if all of this is true, because Intent then does the step again:
+If a search finds nothing, that proves nothing either. New issues on GitHub, for example, took 5 to 10 seconds to appear in its search when we tried it. So let `check` keep looking for a while:
 
-- The tool finds new things at once.
+```toml
+[open_issue.check]
+tool = "search_issues"
+arguments = { query = "key" }
+constants = { owner = "me", repo = "shop" }
+found = "items"
+contains_key = true
+keep_looking = 30  # seconds
+```
+
+It asks again after 1 second, then 2, then 4, and so on, because some services only allow a few searches a minute. If it still finds nothing, Intent stops for a person. Only add `empty = "not-done"` if all of this is true, because Intent then does the step again:
+
+- The tool finds new things at once, or always within the time of `keep_looking`.
 - It searches inside texts, or `check` gives it exactly the same text as the step.
 - Stopping the server also stops the work. Many servers only pass a request on to a website, which may still carry it out.
 
-If a tool takes neither, there is no safe way to look, and a person has to settle a lost answer.
+If a tool takes neither a reference nor a text, there is no safe way to look, and a person has to settle a lost answer.
 
 Run it from the project root as before. Delete `examples/warehouse/world.json` first and use a new database, to start over:
 

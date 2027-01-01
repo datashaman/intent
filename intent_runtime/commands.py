@@ -160,8 +160,7 @@ def handler_from(settings: Any, directory: Path) -> Handler:
     require("command" in settings or "server" in settings, "needs a command, a server, or record_only = true")
     require(not {"command", "server"} <= set(settings), "needs a command or a server, not both")
     only_known(settings, SHARED | (CALL if "server" in settings else {"command"}))
-    timeout = settings.get("timeout", DEFAULT_TIMEOUT)
-    require(type(timeout) in (int, float) and 0 < timeout < float("inf"), "timeout must be a number of seconds above 0")
+    timeout = seconds_from(settings, "timeout", DEFAULT_TIMEOUT)
     failure = settings.get("failure", "unknown")
     require(failure in ("unknown", "not-done"), 'failure must be "unknown" or "not-done"')
     retries = settings.get("retries", 0)
@@ -202,25 +201,33 @@ def handler_from(settings: Any, directory: Path) -> Handler:
 
 
 def lookup_from(check: dict[str, Any], settings: dict[str, Any], directory: Path, timeout: float) -> LookUp:
-    only_known(check, CALL | {"found", "contains_key", "empty"})
+    only_known(check, CALL | {"found", "contains_key", "empty", "keep_looking"})
     require("server" in check or "server" in settings, "needs a server")
     server = arguments_from(check if "server" in check else settings, "server")
     tool = tool_from(check, server, {"readOnlyHint": "read-only"})
     contains_key, empty = check.get("contains_key", False), check.get("empty", "unknown")
     require(type(contains_key) is bool, "contains_key must be true or false")
     require(empty in ("unknown", "not-done"), 'empty must be "unknown" or "not-done"')
+    keep_looking = seconds_from(check, "keep_looking", 0)
     if tool.found is None:
         require(contains_key, 'needs found, such as "shipments": the list of what it finds. Or contains_key = true')
         needless = sorted({"empty", "returns"} & set(check))
         require(not needless, f"{' and '.join(needless)} can only be used with found")
         # Otherwise an answer such as "nothing found for 1234" would count as having found it.
         require(not tool.sends_key, "contains_key needs found if the tool is given the key, which it may just repeat")
-    return LookUp(CallTool(tool, directory, timeout), contains_key, Outcome(empty))
+    return LookUp(CallTool(tool, directory, timeout), contains_key, Outcome(empty), keep_looking)
 
 
 def only_known(settings: dict[str, Any], known: set[str]) -> None:
     unknown = sorted(set(settings) - known)
     require(not unknown, f"unknown settings: {', '.join(unknown)}")
+
+
+def seconds_from(settings: dict[str, Any], name: str, default: float) -> float:
+    seconds = settings.get(name, default)
+    valid = type(seconds) in (int, float) and (0 < seconds < float("inf") or name not in settings)
+    require(valid, f"{name} must be a number of seconds above 0")
+    return seconds
 
 
 def arguments_from(settings: dict[str, Any], name: str) -> tuple[str, ...]:

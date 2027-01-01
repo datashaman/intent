@@ -66,6 +66,17 @@ def book(reference, what, then="answer", **names):
 def search(reference=None, answer="list"):
     lines = [json.loads(line) for line in Path("ledger").read_text().splitlines()] if Path("ledger").exists() else []
     parcels = [{"number": i} for i, (key, _) in enumerate(lines, 1) if key == reference]
+    with open("asked", "a") as file:
+        file.write(f"{answer}\n")
+    first_two = len(Path("asked").read_text().splitlines()) <= 2
+    if answer == "later":
+        answer = "others" if first_two else "similar"
+    if answer == "logged later":
+        answer = "others" if first_two else "log"
+    if answer == "listed later":
+        return result(content=[], structuredContent={"parcels": [] if first_two else parcels})
+    if answer == "limited" and first_two:
+        return result(content=[{"type": "text", "text": "too many requests"}], isError=True)
     everything = [{"number": i, "note": f"{what} (ref {key})"} for i, (key, what) in enumerate(lines, 1)]
     others = [{"number": 98, "note": "ref 1234"}, {"number": 99}]
     if answer == "log":
