@@ -1,4 +1,4 @@
-# Intent — executable domain language (v0.8)
+# Intent — executable domain language (v0.9)
 
 [![Test](https://github.com/datashaman/intent/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/datashaman/intent/actions/workflows/test.yml)
 

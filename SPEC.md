@@ -1,4 +1,4 @@
-# Intent language specification — v0.8 (draft)
+# Intent language specification — v0.9 (draft)
 
 This document defines the Intent language and the runtime semantics of the reference interpreter (`intent_runtime`). Where this document and the implementation disagree, that is a bug in one of them. [§10](#10-limitations-and-out-of-scope) lists deliberate limitations.
 
@@ -724,14 +724,14 @@ All errors derive from `DomainError` (itself a `ValueError`):
 
 ## 10. Limitations and out of scope
 
-Deliberate limitations of v0.8:
+Deliberate limitations of v0.9:
 
 1. **Null guards are syntactic.** Only direct `alias.field == null` / `!= null` comparisons count as guards ([§5.4](#54-null-guards)). A guard expressed any other way, such as `t.priority >= 0` or an `exists(…)`, does not make a field non-null, and guard knowledge does not flow out of a quantifier into the expression around it.
 2. **Enum constants share one namespace for lookup.** A bare name resolves to a constant if *any* enum declares it; static typing then checks it against the field it is compared with or assigned to.
 3. **`str` to `ref` is checked at runtime.** Assigning or comparing a `str` with a `ref(E)` is allowed statically; a dangling reference is rejected when the transition runs.
 4. **Expressions fit on one line.** Only block quantifiers ([§3.6](#36-predicate-blocks)) span lines.
 
-Out of scope for v0.8 (see also the [README](README.md#limits)): entity creation and deletion, authorization, timers, human tasks, and action costs or priorities.
+Out of scope for v0.9 (see also the [README](README.md#limits)): entity creation and deletion, authorization, timers, human tasks, and action costs or priorities.
 
 ## 11. Conformance
 
