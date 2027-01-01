@@ -1,4 +1,4 @@
-# What to run for each capability in ../fulfilment.intent. Commands run in this directory.
+# What to run for each capability in warehouse.intent. Commands run in this directory.
 
 [reserve]
 command = ["python3", "warehouse.py", "reserve"]
@@ -8,6 +8,10 @@ failure = "not-done"  # safe here: warehouse.py saves the reservation as the ver
 record_only = true  # nothing to run; only the new status is recorded
 
 [ship]
-command = ["python3", "warehouse.py", "ship"]
-check = ["python3", "warehouse.py", "was-shipped"]  # a failure may have come after the parcel was booked
+command = ["python3", "warehouse.py", "ship"]  # prints the tracking number
+check = ["python3", "warehouse.py", "was-shipped"]  # looks it up, if the answer to "ship" was lost
 timeout = 10
+
+[cancel]
+command = ["python3", "warehouse.py", "cancel"]  # is given the tracking number that "ship" returned
+idempotent = true  # cancelling the same parcel twice does no harm

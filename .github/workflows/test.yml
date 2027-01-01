@@ -81,7 +81,7 @@ jobs:
           set -euo pipefail
           db="$RUNNER_TEMP/fulfilment.db"
           intent --version
-          intent check examples/*.intent >/dev/null
+          intent check examples/*.intent examples/*/*.intent >/dev/null
           intent --db "$db" plan fulfil_orders
           intent --db "$db" run fulfil_orders | python -c 'import json,sys; r=json.load(sys.stdin); assert r["achieved"] and len(r["executed"]) == 6, r'
           intent --db "$db" run fulfil_orders | python -c 'import json,sys; r=json.load(sys.stdin); assert r["executed"] == [], r'
@@ -95,6 +95,10 @@ jobs:
             | python -c 'import json,sys; r=json.load(sys.stdin); assert r["classification"] == "forced", r'
           intent --spec examples/rostering.intent --db "$RUNNER_TEMP/roster.db" run roster_filled \
             | python -c 'import json,sys; r=json.load(sys.stdin); assert r["achieved"] and r["evaluations"]["everyone_works"], r'
-          WAREHOUSE_WORLD="$RUNNER_TEMP/world.json" intent --seed examples/warehouse/seed.json \
-            --db "$RUNNER_TEMP/warehouse.db" run fulfil_orders --handlers examples/warehouse/handlers.toml \
+          export WAREHOUSE_WORLD="$RUNNER_TEMP/world.json"
+          intent --spec examples/warehouse/warehouse.intent --db "$RUNNER_TEMP/warehouse.db" \
+            run fulfil_orders --handlers examples/warehouse/handlers.toml \
             | python -c 'import json,sys; r=json.load(sys.stdin); assert r["achieved"] and len(r["failed"]) == 2, r'
+          intent --spec examples/warehouse/warehouse.intent --db "$RUNNER_TEMP/warehouse.db" \
+            run recall_orders --handlers examples/warehouse/handlers.toml \
+            | python -c 'import json,sys; r=json.load(sys.stdin); assert len(r["executed"]) == 2, r'

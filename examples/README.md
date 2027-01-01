@@ -5,7 +5,7 @@
 | [Fulfilment](#fulfilment) | Planning around a choice that looks fine but leads nowhere |
 | [Publishing](#publishing) | The same engine in another domain, where the objective is really a script |
 | [Rostering](#rostering) | A realistic problem with many rules and one capability |
-| [Warehouse](#doing-real-work) | Running real commands, including ones that fail |
+| [Warehouse](#doing-real-work) | Running real commands, including ones that fail or return a value |
 
 Run the commands from the project root. They use `intent`, which `pip install -e .` provides; `python3 -m intent_runtime` is the same without installing. Each example needs its own database file.
 
@@ -100,7 +100,19 @@ For larger rosters, see [performance](../docs/performance.md).
 
 ## Doing real work
 
-So far, `run` has only recorded each step. With a handlers file it also runs a command for each one. The [warehouse](warehouse) example does this for the same `fulfilment.intent`, unchanged. Its [handlers.toml](warehouse/handlers.toml) says what to run:
+So far, `run` has only recorded each step. With a handlers file it also runs a command for each one.
+
+[warehouse.intent](warehouse/warehouse.intent) is the fulfilment domain with two additions. Shipping gives back a tracking number, which isn't known until the parcel is booked. And a shipment can be cancelled:
+
+```text
+capability ship(order: Order):
+    requires order.status == packed
+    set order.status = shipped
+    returns order.tracking
+    emits OrderShipped
+```
+
+[handlers.toml](warehouse/handlers.toml) says what to run:
 
 ```toml
 [reserve]
@@ -111,17 +123,21 @@ failure = "not-done"  # safe here: warehouse.py saves the reservation as the ver
 record_only = true  # nothing to run; only the new status is recorded
 
 [ship]
-command = ["python3", "warehouse.py", "ship"]
-check = ["python3", "warehouse.py", "was-shipped"]  # a failure may have come after the parcel was booked
+command = ["python3", "warehouse.py", "ship"]  # prints the tracking number
+check = ["python3", "warehouse.py", "was-shipped"]  # looks it up, if the answer to "ship" was lost
 timeout = 10
+
+[cancel]
+command = ["python3", "warehouse.py", "cancel"]  # is given the tracking number that "ship" returned
+idempotent = true  # cancelling the same parcel twice does no harm
 ```
 
-[warehouse.py](warehouse/warehouse.py) is a pretend warehouse that goes wrong in two ways on purpose. North is closed, although Intent's records say it has stock. And the connection drops just after the first parcel is booked.
+[warehouse.py](warehouse/warehouse.py) is a pretend warehouse that goes wrong in two ways on purpose. North is closed, although Intent's records say it has stock. And the connection drops just after the first parcel is booked, before its tracking number arrives.
 
 ```sh
-intent --seed examples/warehouse/seed.json --db warehouse.db \
+intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
   run fulfil_orders --handlers examples/warehouse/handlers.toml
-intent --db warehouse.db attempts
+intent --spec examples/warehouse/warehouse.intent --db warehouse.db attempts
 ```
 
 Both orders are still shipped. The attempts, in short:
@@ -130,16 +146,28 @@ Both orders are still shipped. The attempts, in short:
 |---|---|---|
 | `reserve(order=A-small, stock=north)` | not done | North is closed |
 | `reserve(order=A-small, stock=south)` | done | Intent planned again without the step that failed |
-| `ship(order=A-small)` | done | The connection dropped, but `check` found the parcel was booked, so it was not booked twice |
+| `ship(order=A-small)` | done | The connection dropped. `check` found the parcel and its tracking number, so it was not booked twice |
 | `reserve(order=B-large, stock=north)` | not done | A failure rules out one exact step, so north is asked again for this order |
 | `reserve(order=B-large, stock=south)` | done | |
 | `ship(order=B-large)` | done | |
 
-What "really" happened is in `examples/warehouse/world.json`. To start over, delete that file and `warehouse.db`.
+### Using a value later
+
+Suppose the products have to be recalled. The courier knows nothing about orders, only about tracking numbers. Intent recorded those, and passes them on:
+
+```sh
+intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
+  run recall_orders --handlers examples/warehouse/handlers.toml
+```
+
+Both parcels are cancelled, by number. You can see that in `examples/warehouse/world.json`, which holds what "really" happened. To start over, delete that file and `warehouse.db`.
+
+Rules can ask whether a returned value is there, but not what it is. [SPEC §3.7](../SPEC.md#37-returned-values) explains why.
 
 ### Writing your own handlers
 
 - Each command gets the step as JSON on standard input. Exit code 0 means it was done, and only then is the new state recorded.
+- If the step returns values, the command prints them as JSON and nothing else: `{"order.tracking": "PARCEL-1"}`. `check` prints them after the word `done`. Without a usable value the step can't be recorded, so give such a step a `check` that can look it up.
 - **If a step certainly did not happen**, Intent looks for another legal way to reach the objective. If there is none, it stops and lists what failed.
 - **If it is unclear**, for example after a timeout, Intent runs your `check` command. Without one it stops with exit code 3. Find out what happened, then run `intent resolve ID done` or `intent resolve ID not-done`.
 - Such a step is never repeated by itself, unless you set `idempotent = true`.

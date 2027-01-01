@@ -335,33 +335,42 @@ class CommandLineTests(CommandsTestCase):
     def test_warehouse_example(self):
         example = ROOT / "examples" / "warehouse"
         world_file = self.directory / "world.json"
+        spec, handlers = ("--spec", str(example / "warehouse.intent")), ("--handlers", str(example / "handlers.toml"))
+
+        def tracking():
+            orders = self.intent(*spec, "status")["state"]["Order"]
+            return {name: order["tracking"] for name, order in orders.items()}
+
         with mock.patch.dict(os.environ, WAREHOUSE_WORLD=str(world_file)):
-            arguments = ("--seed", str(example / "seed.json"), "run", "fulfil_orders")
-            result = self.intent(*arguments, "--handlers", str(example / "handlers.toml"))
-        self.assertTrue(result["achieved"])
-        self.assertEqual(
-            [failure["action"] for failure in result["failed"]],
-            ["reserve(order=A-small, stock=north)", "reserve(order=B-large, stock=north)"],
-        )
-        attempts = self.intent("attempts")
-        shipped = [a for a in attempts if a["action"].startswith("ship")]
-        self.assertEqual([(a["outcome"], a["settled_by"]) for a in shipped], [("done", "check"), ("done", "handler")])
-        # The pretend world agrees with the journal: the same operations, each exactly once.
-        world = json.loads(world_file.read_text())
-        self.assertEqual(
-            list(world["reserved"]) + list(world["shipped"]),
-            [
-                a["key"]
+            result = self.intent(*spec, "run", "fulfil_orders", *handlers)
+            self.assertTrue(result["achieved"])
+            self.assertEqual(
+                [failure["action"] for failure in result["failed"]],
+                ["reserve(order=A-small, stock=north)", "reserve(order=B-large, stock=north)"],
+            )
+            # The first number was lost with the connection, and found again by the check.
+            self.assertEqual(tracking(), {"A-small": "PARCEL-1", "B-large": "PARCEL-2", "C-unpaid": None})
+            attempts = self.intent(*spec, "attempts")
+            shipped = [a for a in attempts if a["action"].startswith("ship")]
+            self.assertEqual(
+                [(a["outcome"], a["settled_by"]) for a in shipped], [("done", "check"), ("done", "handler")]
+            )
+
+            # The pretend world agrees with the journal: the same operations, each exactly once.
+            world = json.loads(world_file.read_text())
+            done = {
+                kind: [a["key"] for a in attempts if a["action"].startswith(kind) and a["outcome"] == "done"]
                 for kind in ("reserve", "ship")
-                for a in attempts
-                if a["action"].startswith(kind) and a["outcome"] == "done"
-            ],
-        )
-        orders = self.intent("status")["state"]["Order"]
-        self.assertEqual(
-            {r["order"]: r["stock"] for r in world["reserved"].values()},
-            {name: order["stock"] for name, order in orders.items() if order["stock"]},
-        )
+            }
+            self.assertEqual(list(world["reserved"]), done["reserve"])
+            self.assertEqual([parcel["key"] for parcel in world["parcels"].values()], done["ship"])
+
+            # A later run cancels both parcels, which the courier only knows by the recorded numbers.
+            result = self.intent(*spec, "run", "recall_orders", *handlers)
+            self.assertEqual(result["executed"], ["cancel(order=A-small)", "cancel(order=B-large)"])
+            world = json.loads(world_file.read_text())
+            self.assertEqual([parcel["cancelled"] for parcel in world["parcels"].values()], [True, True])
+            self.assertEqual(set(tracking().values()), {None})
 
     def test_ctrl_c_stops_the_command_and_leaves_the_step_open(self):
         self.script("slow", "open('started', 'w').close(); time.sleep(60); record()")

@@ -75,7 +75,7 @@ These options go before the command:
 | [SPEC.md](SPEC.md) | The exact rules of the language and the runtime |
 | [docs/performance.md](docs/performance.md) | How large a problem it can handle, and using the clingo solver |
 | [docs/design-real-steps.md](docs/design-real-steps.md) | Why real steps work the way they do |
-| [docs/design-returned-values.md](docs/design-returned-values.md) | Planned for v0.4: recording values that real steps return |
+| [docs/design-returned-values.md](docs/design-returned-values.md) | Why rules can't read the values that real steps return |
 
 ## Limits
 
@@ -85,7 +85,8 @@ This is a research prototype for small problems, not a production workflow engin
 - **All steps cost the same.** It finds the fewest steps, not the cheapest or fastest.
 - **Records can't be created or deleted**, only changed.
 - **There is no** authorization, scheduling, parallel work or approval by people.
-- **A real step can't return a value** to record, such as a tracking number, and nothing is undone automatically.
+- **Rules can't depend on a value that a real step returns**, such as a price. They can only ask whether it is there.
+- **Nothing is undone automatically.**
 - **Real steps need Linux or macOS.**
 
 ## Development
