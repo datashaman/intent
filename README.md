@@ -80,6 +80,7 @@ These options go before the command:
 | [docs/design-returned-values.md](docs/design-returned-values.md) | Why rules can't read the values that real steps return |
 | [docs/design-mcp-tools.md](docs/design-mcp-tools.md) | Why steps that call MCP tools work the way they do |
 | [docs/design-combined-arguments.md](docs/design-combined-arguments.md) | Why MCP tools without a reference number can still be checked |
+| [docs/design-mcp-web.md](docs/design-mcp-web.md) | How MCP servers over the web could be used (not built yet) |
 
 ## Limits
 
