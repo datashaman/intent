@@ -85,7 +85,7 @@ objective fulfil_orders:
         order.paid implies order.status == shipped
 ```
 
-See `examples/fulfilment.intent` for the complete domain. State lives in a separate JSON seed; after initialization SQLite owns the live state.
+See `examples/fulfilment.intent` for the complete domain and [SPEC.md](SPEC.md) for the full language and runtime specification. State lives in a separate JSON seed; after initialization SQLite owns the live state.
 
 | Declaration | Meaning |
 |---|---|

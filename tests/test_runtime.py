@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from intent_runtime.language import DomainError, Rejected, parse
+from intent_runtime.language import DomainError, Rejected, evaluate, expression, parse
 from intent_runtime.runtime import (Action, Conflict, Journal, NoPlan, SearchLimit,
                                     achieved, evaluations, plan, run, transition, validate_state)
 
@@ -134,6 +134,51 @@ class RuntimeTests(unittest.TestCase):
             db.write_text("not a database")
             with self.assertRaises(sqlite3.DatabaseError):
                 Journal(db, self.source, self.domain, self.seed)
+
+    def test_equality_is_strictly_typed_and_comparisons_chain(self):
+        state = self.seed
+        order = {"order": ("Order", "A-small")}  # quantity 2, status pending, stock null
+
+        def value(source, scope=order):
+            return evaluate(expression(source), self.domain, state, scope)
+
+        self.assertFalse(value("1 == true"))
+        self.assertTrue(value("1 != true"))
+        self.assertTrue(value("null == null"))
+        self.assertFalse(value("order.stock == 0"))
+        self.assertTrue(value("order.status == pending"))
+        self.assertTrue(value("order.status == 'pending'"))
+        self.assertTrue(value("0 < order.quantity <= 2"))
+        self.assertFalse(value("0 < order.quantity < 2"))
+        # Chains short-circuit: the type error on the right is never reached.
+        self.assertFalse(value("order.quantity > 5 > order.stock"))
+        with self.assertRaises(DomainError):
+            value("order.quantity > order.stock")
+
+    def test_quantifiers_over_no_records(self):
+        empty = {**self.seed, "Order": {}}
+        results = [evaluate(expression(source), self.domain, empty)
+                   for source in ("forall(o in Order, false)", "exists(o in Order, true)",
+                                  "sum_where(o in Order, o.quantity, true)")]
+        self.assertEqual(results, [True, False, 0])
+
+    def test_aliased_parameters_cannot_write_same_field(self):
+        source = "\n".join([
+            "domain transfers",
+            "entity Account:",
+            "    balance: int",
+            "capability transfer(source: Account, target: Account):",
+            "    requires source.balance > 0",
+            "    set source.balance -= 1",
+            "    set target.balance += 1",
+            "    emits Transferred",
+        ])
+        domain = parse(source)
+        seed = {"Account": {"a": {"balance": 1}, "b": {"balance": 0}}}
+        with self.assertRaisesRegex(Rejected, "aliased effects"):
+            transition(domain, seed, action("transfer", source="a", target="a"))
+        moved, _ = transition(domain, seed, action("transfer", source="a", target="b"))
+        self.assertEqual(moved["Account"], {"a": {"balance": 0}, "b": {"balance": 1}})
 
     def test_unrelated_domain_uses_same_runtime(self):
         source, domain, seed = load("publishing")
