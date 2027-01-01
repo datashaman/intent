@@ -1,6 +1,6 @@
 # Intent language specification — v0.1 (draft)
 
-This document defines the Intent language and the runtime semantics of the reference interpreter (`intent_runtime`). Where this document and the implementation disagree, that is a bug in one of them; [§10](#10-known-gaps-and-unspecified-behaviour) lists the places where the current behaviour is known to be accidental rather than designed.
+This document defines the Intent language and the runtime semantics of the reference interpreter (`intent_runtime`). Where this document and the implementation disagree, that is a bug in one of them. [§10](#10-limitations-and-out-of-scope) lists deliberate limitations.
 
 The key words **MUST**, **MUST NOT** and **MAY** are used in their RFC 2119 sense.
 
@@ -15,7 +15,7 @@ The key words **MUST**, **MUST NOT** and **MAY** are used in their RFC 2119 sens
 7. [Evaluation semantics](#7-evaluation-semantics)
 8. [Transitions](#8-transitions)
 9. [Planning and execution](#9-planning-and-execution)
-10. [Known gaps and unspecified behaviour](#10-known-gaps-and-unspecified-behaviour)
+10. [Limitations and out of scope](#10-limitations-and-out-of-scope)
 11. [Conformance](#11-conformance)
 
 ---
@@ -55,41 +55,41 @@ NAME := [A-Za-z_] \w*
 
 The following have fixed meaning and MUST NOT be used as enum values: `true`, `false`, `null`, `forall`, `exists`, `sum_where`, `implies`.
 
-Declaration keywords (`domain`, `entity`, `capability`, `invariant`, `objective`, `evaluation`) and clause keywords (`requires`, `set`, `emits`, `ensure`) are recognised by position only.
+Expressions are tokenized as Python, so a Python keyword (`and`, `not`, `in`, `if`, `class`, `True`, `None`, …) could never be referenced in one. Python keywords therefore MUST NOT be used as entity names, field names, parameter names or enum values.
 
-Because expressions use Python's tokenizer, Python keywords (`and`, `or`, `not`, `in`, `if`, `True`, …) are also effectively reserved inside expressions (see [§10](#10-known-gaps-and-unspecified-behaviour)).
+Declaration keywords (`domain`, `entity`, `capability`, `invariant`, `objective`, `evaluation`) and clause keywords (`requires`, `set`, `emits`, `ensure`) are recognised by position only.
 
 ## 3. Declarations
 
 ### 3.1 Grammar
 
-Whitespace shown as a single space MUST be exactly one space, except inside the expression, type and parameter positions noted below.
+`WS` is one or more spaces and `WS?` is optional spaces. Within a line, whitespace is otherwise free only inside expressions.
 
 ```text
 specification := domain_decl declaration*
-domain_decl   := "domain" " " NAME                       (first significant line, indent 0)
+domain_decl   := "domain" WS NAME                        (first significant line, indent 0)
 declaration   := entity | capability | invariant | objective | evaluation
 
-entity        := "entity" " " NAME ":" NEWLINE  field+
+entity        := "entity" WS NAME WS? ":" NEWLINE  field+
 field         := NAME WS? ":" WS? type                   (one per body line)
-type          := base_type ["?"]                          (no whitespace before "?")
+type          := base_type WS? ["?"]
 base_type     := "int" | "str" | "bool"
-               | "enum(" NAME (WS? "," WS? NAME)* ")"
-               | "ref(" NAME ")"
+               | "enum" WS? "(" WS? NAME (WS? "," WS? NAME)* WS? ")"
+               | "ref" WS? "(" WS? NAME WS? ")"
 
-capability    := "capability" " " NAME "(" [param ("," param)*] "):" NEWLINE  clause+
-param         := WS? NAME ":" WS? NAME WS?
-clause        := "requires" " " expression
-               | "set" " " NAME "." NAME WS? ("=" | "+=" | "-=") WS? expression
-               | "emits" " " NAME
+capability    := "capability" WS NAME WS? "(" param (WS? "," param)* ")" WS? ":" NEWLINE  clause+
+param         := WS? NAME WS? ":" WS? NAME WS?
+clause        := "requires" WS expression
+               | "set" WS NAME WS? "." WS? NAME WS? ("=" | "+=" | "-=") WS? expression
+               | "emits" WS NAME
 
-invariant     := "invariant" " " NAME ":" NEWLINE  predicate_block
-objective     := "objective" " " NAME ":" NEWLINE  "ensure" " " predicate_block
-evaluation    := "evaluation" " " NAME ":" NEWLINE  predicate_block
+invariant     := "invariant" WS NAME WS? ":" NEWLINE  predicate_block
+objective     := "objective" WS NAME WS? ":" NEWLINE  "ensure" WS predicate_block
+evaluation    := "evaluation" WS NAME WS? ":" NEWLINE  predicate_block
 
 predicate_block := quantifier_header NEWLINE predicate_block   (body more deeply indented)
                  | expression
-quantifier_header := ("forall" | "exists") " " NAME " in " NAME ":"
+quantifier_header := ("forall" | "exists") WS NAME WS "in" WS NAME WS? ":"
 ```
 
 ### 3.2 `domain`
@@ -106,10 +106,10 @@ entity Order:
 ```
 
 - Each body line declares one field. At least one field is required.
-- Field names MUST be unique within the entity and MUST NOT be `id`.
+- Field names MUST be unique within the entity, MUST NOT be `id`, MUST NOT start with `_` (attributes beginning with `_` are not readable in expressions), and MUST NOT be Python keywords ([§2.3](#23-reserved-words)).
 - Every entity has an implicit, read-only field `id` of type string, whose value is the record's key in the state ([§6](#6-state-model)).
 - A trailing `?` makes the field **nullable**. Fields without `?` MUST NOT be `null`.
-- Entity names MUST be unique. A domain MUST declare at least one entity.
+- Entity names MUST be unique and MUST NOT be Python keywords. A domain MUST declare at least one entity.
 
 Field types:
 
@@ -118,7 +118,7 @@ Field types:
 | `int` | Integers (arbitrary precision). Booleans are not integers. |
 | `str` | Strings. |
 | `bool` | `true` / `false`. |
-| `enum(a, b, …)` | One of the listed names, represented as a string. Values MUST be identifiers, unique within the enum, and not reserved ([§2.3](#23-reserved-words)). |
+| `enum(a, b, …)` | One of the listed names, represented as a string. Values MUST be identifiers, unique within the enum, and not reserved ([§2.3](#23-reserved-words)). The same value MAY appear in several enums. |
 | `ref(E)` | The `id` of an existing record of entity `E`. `E` MUST be declared (forward references are allowed). |
 
 ### 3.4 `capability`
@@ -132,11 +132,11 @@ capability reserve(order: Order, stock: Stock):
     emits StockReserved
 ```
 
-- **Parameters** bind an alias to an entity type. Aliases MUST be unique within the capability. The same entity type MAY appear more than once.
+- **Parameters** bind an alias to an entity type. There MUST be at least one, since effects can only write to parameters. Aliases MUST be unique within the capability and MUST NOT be Python keywords. The same entity type MAY appear more than once.
 - **`requires`** clauses (zero or more) are boolean preconditions over the parameters.
 - **`set`** clauses (one or more) are effects. The target MUST be `alias.field` where `alias` is a parameter and `field` is a declared field of its entity; `id` is not assignable. No two effects in one capability MAY name the same `alias.field`.
-  - `=` assigns the value of the expression.
-  - `+=` / `-=` add to / subtract from the current integer value.
+  - `=` assigns the value of the expression, which MUST be assignable to the field ([§5.3](#53-assignability)).
+  - `+=` / `-=` add to / subtract from the current integer value. The target MUST be an `int` field that is non-null, either because it is not nullable or because an earlier `requires` clause guards it ([§5.4](#54-null-guards)).
 - **`emits`** (exactly one) names the event recorded when the transition is committed.
 - Clauses MAY appear in any order; `requires` clauses are evaluated in source order ([§8](#8-transitions)).
 - Capability names MUST be unique.
@@ -213,19 +213,80 @@ The first argument of `forall`, `exists` and `sum_where` MUST be a **binder** `a
 
 ## 5. Static validation
 
-A specification is rejected when it is parsed (`DomainError`) if any of the following fails:
+A specification is rejected when it is parsed (`DomainError`) unless all of the following hold. Declarations MAY refer to entities declared later in the file.
 
 1. Every rule in [§2](#2-lexical-structure)–[§4](#4-expressions).
 2. Every `ref(E)` and every capability parameter names a declared entity.
-3. Every bare name in an expression is `true`, `false`, `null` or a declared enum value (of any entity).
+3. Every bare name in an expression is `true`, `false`, `null` or a declared enum value.
 4. Every `alias.field` refers to a binding in scope, and `field` is `id` or a declared field of that binding's entity.
 5. `forall` and `exists` take exactly 2 arguments, `sum_where` exactly 3, `implies` exactly 2.
 6. Every binder names a declared entity and does not shadow.
 7. Effect targets satisfy [§3.4](#34-capability).
+8. Every expression is well typed ([§5.1](#51-types)–[§5.4](#54-null-guards)).
 
-There is **no static type checking** of expressions. For example `requires order.quantity` (an int used as a predicate) passes validation and fails when evaluated ([§7.3](#73-type-errors)).
+Errors are reported as `Line N: message`, where `N` is the line holding the offending field, clause or expression.
 
-Parse errors report the line number of the enclosing declaration, not of the offending body line.
+### 5.1 Types
+
+Every expression has a static type:
+
+| Expression | Type |
+|---|---|
+| integer literal | `int` |
+| string literal | `str` |
+| `true`, `false` | `bool` |
+| `null` | `null` |
+| enum constant `v` | *constant* `v` |
+| `alias.id` | `ref(E)`, where `E` is the alias's entity |
+| `alias.field` | the field's declared type, nullable if declared with `?` unless guarded ([§5.4](#54-null-guards)) |
+| `and`, `or`, `not`, comparisons, `implies`, `forall`, `exists` | `bool` |
+| `+`, `-`, `*`, unary `-`, `sum_where` | `int` |
+
+Typing rules:
+
+- Operands of `and`, `or`, `not` and `implies`, quantifier bodies, the `sum_where` condition, `requires` clauses, and invariant, objective and evaluation predicates MUST be non-nullable `bool`.
+- Operands of arithmetic and of `<`, `<=`, `>`, `>=`, and the `sum_where` value, MUST be non-nullable `int`.
+- Operands of `==` and `!=` MUST be **comparable** ([§5.2](#52-comparability)).
+
+### 5.2 Comparability
+
+Two types are comparable when an equality between them could ever be true:
+
+| Left | Right | Comparable when |
+|---|---|---|
+| `int`, `str` or `bool` | the same type | always |
+| `enum(…)` | `enum(…)` | their value sets overlap |
+| `enum(…)` | constant `v` | `v` is one of the enum's values |
+| constant | constant | always |
+| `ref(E)` | `ref(E)` | same entity `E` |
+| `ref(E)` | `str` | always (IDs are strings) |
+| `null` | any type | the other side is `null` or nullable |
+
+Everything else is rejected, so an enum field can only be compared with its own values (`status == shipped`), never with a string literal (`status == 'shipped'`) or another enum's value. Nullability does not affect comparability otherwise: `int?` is comparable with `int`.
+
+### 5.3 Assignability
+
+`set alias.field = expr` requires the type of `expr` to be assignable to the field:
+
+- `null` is assignable only to a nullable field; a nullable value is assignable only to a nullable field (or once guarded).
+- `int`, `str`, `bool` fields accept only the same type.
+- An `enum(…)` field accepts one of its own constants, or an enum whose values are a subset of its own.
+- A `ref(E)` field accepts a `ref(E)` value (such as `other.id`, or another `ref(E)` field), or a `str`. A `str` is accepted because IDs are strings; whether the record exists depends on the data, so it is checked when the transition runs ([§6.3](#63-state-validity)).
+
+### 5.4 Null guards
+
+A nullable field is treated as non-null wherever a guard proves it. A guard is a comparison `alias.field != null` (or `null != alias.field`) that is known to be true, or `alias.field == null` known to be false. Guard knowledge flows:
+
+| Form | Known in |
+|---|---|
+| `a and b` | `b` knows the guards that make `a` true |
+| `a or b` | `b` knows the guards that make `a` false |
+| `implies(a, b)` / `a implies b` | `b` knows the guards that make `a` true |
+| `not a` | swaps which guards are true and false |
+| `sum_where(x in E, v, c)` | `v` knows the guards that make `c` true |
+| capability `requires` | each later `requires` clause, and every `set` effect, knows the guards of earlier `requires` clauses |
+
+For example `t.priority != null and t.priority > 0`, `t.priority == null or t.priority > 0`, and `requires t.priority != null` followed by `set t.priority += 1` are all well typed; `t.priority > 0` alone is not. This is sound because evaluation short-circuits ([§7.2](#72-operators)) and all preconditions hold before any effect runs ([§8](#8-transitions)).
 
 ## 6. State model
 
@@ -261,11 +322,11 @@ A state is **valid** when it has the shape in [§6.1](#61-shape), every field va
 
 | Check | On failure |
 |---|---|
-| Shape and field types | `DomainError` (a malformed state or a spec bug) |
+| Shape and field types | `DomainError` (a malformed seed; static typing prevents transitions from causing it) |
 | Reference integrity (`ref` points to an existing record) | `Rejected` |
 | Invariants | `Rejected` ("Invariant violated: *name*") |
 
-The seed MUST be valid. Reference integrity and invariants depend on the data, so a transition that breaks them is illegal; a transition that breaks field types indicates a defect in the specification.
+The seed MUST be valid. Reference integrity and invariants depend on the data, so a transition that breaks them is illegal.
 
 ## 7. Evaluation semantics
 
@@ -281,7 +342,7 @@ Expressions are evaluated against a state and a scope mapping aliases to `(entit
 | `alias.id` | the record's ID |
 | `alias.field` | the record's stored field value |
 
-Enum constants evaluate to plain strings, so `order.status == pending` and `order.status == 'pending'` are equivalent.
+Enum constants evaluate to plain strings. The evaluator would therefore treat `order.status == 'pending'` like `order.status == pending`, but static typing rejects the former ([§5.2](#52-comparability)).
 
 ### 7.2 Operators
 
@@ -295,7 +356,7 @@ Enum constants evaluate to plain strings, so `order.status == pending` and `orde
 
 ### 7.3 Type errors
 
-A type mismatch in [§7.2](#72-operators), or a predicate position (`requires`, invariant, objective, evaluation, quantifier body, `sum_where` condition) that yields a non-boolean, raises `DomainError`. This is treated as a defect in the specification, not as a false predicate (see [§9.1](#91-planning)).
+Static typing ([§5](#5-static-validation)) guarantees that a parsed specification evaluated against a valid state cannot hit a type error. The evaluator still checks types defensively, for expressions built without the parser: a type mismatch in [§7.2](#72-operators), or a predicate position that yields a non-boolean, raises `DomainError` rather than being treated as false.
 
 ### 7.4 Quantifiers and aggregates
 
@@ -332,7 +393,7 @@ An action is **legal** in `S` if these steps complete without raising.
 - `S` is validated first.
 - Search is **breadth-first**. States are deduplicated by canonical JSON (sorted keys, no insignificant whitespace).
 - From each state, candidate actions are enumerated in capability **declaration order**, then over the Cartesian product of **sorted** record IDs for the parameters in declaration order. Candidates that raise `Rejected` are skipped.
-- A `DomainError` that is not a `Rejected` (for example a type error) **aborts** planning.
+- A `DomainError` that is not a `Rejected` **aborts** planning. For a parsed specification and a valid start state this cannot happen ([§7.3](#73-type-errors)).
 - The objective is tested when a state is taken off the queue. If `S` already satisfies it, the plan is empty.
 - Plans are optimal in **number of actions** only. Among equally short plans, the one found first in enumeration order is returned, so planning is deterministic.
 - `max_states` (default 10 000) bounds the number of states taken off the queue. Reaching it raises `SearchLimit`, which does **not** mean no plan exists. Emptying the queue raises `NoPlan`, which means no plan exists.
@@ -367,25 +428,23 @@ All errors derive from `DomainError` (itself a `ValueError`):
 
 | Class | Meaning |
 |---|---|
-| `DomainError` | Invalid specification, malformed state, or a type error at evaluation |
+| `DomainError` | Invalid specification, or malformed state |
 | `Rejected` | An illegal transition or state (failed precondition, broken reference, broken invariant, aliased write) |
 | `NoPlan` | The reachable state graph was exhausted without meeting the objective |
 | `SearchLimit` | The search bound was reached; impossibility is not established |
 | `Conflict` | The stored revision changed between planning and commit |
 
-## 10. Known gaps and unspecified behaviour
+## 10. Limitations and out of scope
 
-These follow from the v0.1 implementation and are candidates for tightening:
+Deliberate limitations of v0.1:
 
-1. **Global enum namespace.** Enum constants are not scoped to an entity or field. `status == shipped` type-checks against any field, and a `str` field equals an enum constant with the same text.
-2. **Python literals and keywords as enum values.** `enum(True, …)` is accepted, but `True` in an expression is Python's boolean literal, so that value can never be referenced. `enum(not, …)` is accepted but cannot appear in an expression at all.
-3. **Underscore fields.** Fields whose names start with `_` can be declared but never read, because attributes beginning with `_` are rejected.
-4. **Zero-parameter capabilities.** `capability x():` parses, but a capability needs at least one effect and effects can only target parameters, so such a capability can never be valid.
-5. **No static typing.** Type errors are found only when an expression is evaluated, and then only on the paths that evaluation actually takes.
-6. **Nullable arithmetic.** `+=` on a nullable `int` holding `null`, or ordering comparisons against `null`, raise `DomainError` and abort planning. Guard with `x != null and …`.
-7. **Parse error locations** point at the declaration line, not the offending body line.
-8. **Whitespace rigidity.** Declaration headers and block-quantifier headers require single spaces exactly as written in [§3.1](#31-grammar).
-9. **No entity creation or deletion**, no external effects, no action costs. See the README's "What this does not validate".
+1. **Null guards are syntactic.** Only direct `alias.field == null` / `!= null` comparisons count as guards ([§5.4](#54-null-guards)). A guard expressed any other way, such as `t.priority >= 0` or an `exists(…)`, does not make a field non-null, and guard knowledge does not flow out of a quantifier into the expression around it.
+2. **Enum constants share one namespace for lookup.** A bare name resolves to a constant if *any* enum declares it; static typing then checks it against the field it is compared with or assigned to.
+3. **`str` to `ref` is checked at runtime.** Assigning or comparing a `str` with a `ref(E)` is allowed statically; a dangling reference is rejected when the transition runs.
+4. **No trailing comments.** `#` starts a comment only at the beginning of a line.
+5. **Expressions fit on one line.** Only block quantifiers ([§3.6](#36-predicate-blocks)) span lines.
+
+Out of scope for v0.1 (see the README's "What this does not validate"): entity creation and deletion, external side effects, authorization, timers, human tasks, and action costs or priorities.
 
 ## 11. Conformance
 
@@ -393,8 +452,12 @@ These follow from the v0.1 implementation and are candidates for tightening:
 
 | Section | Test |
 |---|---|
-| §4.1, §5 | `test_parser_resolves_unknown_bindings_and_disallows_code_execution` |
+| §2.3, §3.3, §3.4 | `test_unreferenceable_names_are_rejected` |
+| §3.1 | `test_whitespace_in_headers_is_flexible` |
+| §4.1, §5 | `test_parser_resolves_unknown_bindings_and_disallows_code_execution`, `test_errors_report_the_offending_line` |
 | §4.2 | `test_implies_call_form_matches_infix_form` |
+| §5.1–§5.3 | `test_expressions_are_statically_typed`, `test_enum_constants_are_scoped_to_their_enum` |
+| §5.4 | `test_nullable_fields_require_a_guard` |
 | §6.3 | `test_falsified_seed_rejected`, `test_dangling_reference_is_rejected_not_a_crash` |
 | §7.2 | `test_equality_is_strictly_typed_and_comparisons_chain` |
 | §7.4 | `test_quantifiers_over_no_records` |

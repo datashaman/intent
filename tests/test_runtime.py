@@ -180,6 +180,111 @@ class RuntimeTests(unittest.TestCase):
         moved, _ = transition(domain, seed, action("transfer", source="a", target="b"))
         self.assertEqual(moved["Account"], {"a": {"balance": 0}, "b": {"balance": 1}})
 
+    # Static checking (SPEC §5). TYPED is a small domain with nullable fields and two enums.
+    TYPED = "\n".join([
+        "domain typed",
+        "entity Task:",
+        "    state: enum(open, done)",
+        "    priority: int?",
+        "    owner: ref(Person)?",
+        "entity Person:",
+        "    mood: enum(happy, sad)",
+        "    handle: str",
+        "",
+    ])
+
+    def assertRejectsSpec(self, body, message):
+        with self.assertRaisesRegex(DomainError, message):
+            parse(self.TYPED + body)
+
+    def test_enum_constants_are_scoped_to_their_enum(self):
+        parse(self.TYPED + "invariant ok:\n    forall t in Task:\n        t.state != done or true\n")
+        self.assertRejectsSpec("invariant x:\n    forall t in Task:\n        t.state != happy\n",
+                               "Cannot compare enum\\(open, done\\) with constant happy")
+        self.assertRejectsSpec("invariant x:\n    forall t in Task:\n        t.state != 'open'\n",
+                               "Cannot compare enum\\(open, done\\) with str")
+        self.assertRejectsSpec("capability c(t: Task):\n    set t.state = happy\n    emits E\n",
+                               "Cannot assign constant happy to t.state")
+
+    def test_expressions_are_statically_typed(self):
+        for body, message in [
+            ("invariant x:\n    forall t in Task:\n        t.priority\n", "Expected bool, got int\\?"),
+            ("invariant x:\n    forall t in Task:\n        t.priority == true\n", "Cannot compare int\\? with bool"),
+            ("invariant x:\n    forall p in Person:\n        p.handle != null\n", "Cannot compare str with null"),
+            ("invariant x:\n    forall p in Person:\n        p.handle + 1 > 0\n", "Expected int, got str"),
+            ("capability c(t: Task, u: Task):\n    set t.owner = u.id\n    emits E\n",
+             "Cannot assign ref\\(Task\\) to t.owner"),
+        ]:
+            with self.subTest(body=body):
+                self.assertRejectsSpec(body, message)
+
+    def test_nullable_fields_require_a_guard(self):
+        self.assertRejectsSpec("invariant x:\n    forall t in Task:\n        t.priority > 0\n",
+                               "t.priority may be null; guard it")
+        self.assertRejectsSpec("capability bump(t: Task):\n    set t.priority += 1\n    emits E\n",
+                               "guard it with requires t.priority != null")
+        for guarded in ["t.priority != null and t.priority > 0",
+                        "t.priority == null or t.priority > 0",
+                        "t.priority != null implies t.priority > 0",
+                        "not (t.priority == null) and t.priority > 0"]:
+            with self.subTest(guarded=guarded):
+                parse(self.TYPED + f"invariant x:\n    forall t in Task:\n        {guarded}\n")
+        parse(self.TYPED + "invariant x:\n    sum_where(t in Task, t.priority, t.priority != null) >= 0\n")
+        domain = parse(self.TYPED + "capability bump(t: Task):\n    requires t.priority != null\n"
+                                    "    set t.priority += 1\n    emits Bumped\n")
+        seed = {"Task": {"t1": {"state": "open", "priority": None, "owner": None},
+                         "t2": {"state": "open", "priority": 1, "owner": None}},
+                "Person": {}}
+        with self.assertRaises(Rejected):
+            transition(domain, seed, action("bump", t="t1"))
+        bumped, _ = transition(domain, seed, action("bump", t="t2"))
+        self.assertEqual(bumped["Task"]["t2"]["priority"], 2)
+
+    def test_unreferenceable_names_are_rejected(self):
+        for body, message in [
+            ("entity X:\n    s: enum(True, a)\n", "Enum value True is a Python keyword"),
+            ("entity X:\n    s: enum(not, a)\n", "Enum value not is a Python keyword"),
+            ("entity X:\n    s: enum(null, a)\n", "Enum value null is reserved"),
+            ("entity X:\n    _s: int\n", "Field _s cannot start with an underscore"),
+            ("entity X:\n    class: int\n", "Field class is a Python keyword"),
+            ("entity X:\n    id: str\n", "Field id is implicit"),
+            ("capability c(if: Task):\n    set if.priority = 1\n    emits E\n", "Parameter if is a Python keyword"),
+            ("capability c():\n    set t.priority = 1\n    emits E\n", "needs at least one parameter"),
+        ]:
+            with self.subTest(body=body):
+                self.assertRejectsSpec(body, message)
+
+    def test_errors_report_the_offending_line(self):
+        for old, new in [
+            ("        stock.capacity >= 0 and stock.available >= 0", "        stock.capacity >= 0 and stock.available >= nope"),
+            ("    set order.stock = stock.id", "    set order.stock = order.quantity"),
+            ("    stock: ref(Stock)?", "    stock: ref(Stok)?"),
+            ("    requires stock.sku == order.sku", "    requires stock.sku == order.paid"),
+        ]:
+            source = self.source.replace(old, new)
+            self.assertNotEqual(source, self.source)
+            line = source.splitlines().index(new) + 1
+            with self.subTest(new=new), self.assertRaisesRegex(DomainError, f"^Line {line}: "):
+                parse(source)
+
+    def test_whitespace_in_headers_is_flexible(self):
+        domain = parse(self.TYPED + "\n".join([
+            "capability  assign ( t :Task ,p: Person ) :",
+            "    requires   t.state == open",
+            "    set t . owner  =  p.id",
+            "    emits   Assigned",
+            "invariant   owned :",
+            "    forall  t  in  Task :",
+            "        t.state == done implies t.owner != null",
+            "entity  Note :",
+            "    about :  ref( Task ) ?",
+            "    kind: enum( memo , todo )",
+            "",
+        ]))
+        self.assertEqual(domain.capabilities["assign"].parameters, {"t": "Task", "p": "Person"})
+        self.assertEqual(domain.entities["Note"]["about"].nullable, True)
+        self.assertEqual(domain.entities["Note"]["kind"].values, ("memo", "todo"))
+
     def test_unrelated_domain_uses_same_runtime(self):
         source, domain, seed = load("publishing")
         with Journal(":memory:", source, domain, seed) as journal:

@@ -123,7 +123,7 @@ Expressions support integer/string/boolean/null values, bare enum constants, ent
 - `exists(stock in Stock, stock.available > 0)`
 - `sum_where(order in Order, order.quantity, order.stock == stock.id)`
 
-The expression interpreter uses a restricted Python AST for parsing and manually evaluates only supported nodes; it never calls Python `eval()` or `exec()`. Field and entity references resolve before evaluation. All effect RHS expressions read the pre-transition snapshot. Duplicate writes, including aliased parameter targets, are prohibited. Invariants are checked on the resulting snapshot.
+The expression interpreter uses a restricted Python AST for parsing and manually evaluates only supported nodes; it never calls Python `eval()` or `exec()`. Field and entity references resolve, and every expression is statically type-checked (including null guards), when the specification is parsed. All effect RHS expressions read the pre-transition snapshot. Duplicate writes, including aliased parameter targets, are prohibited. Invariants are checked on the resulting snapshot.
 
 ## Runtime
 
@@ -151,7 +151,6 @@ The planner is deterministic and minimises the **number of actions**, not financ
 This is a small-state research prototype, not a production workflow engine.
 
 - No external side effects, authorization, timers, durable objective scheduling, human tasks, entity creation/deletion, or distributed transactions.
-- No static scalar expression type checker; runtime evaluation and state validation enforce types.
 - Search is exhaustive within its stated bound and will not scale to large real-world domains as written.
 - No optimizer for cost, risk, priority or time; all actions have equal cost.
 - No LLM integration; the eventual role of an LLM would be proposing objectives/plans or translating user intent, not executing unchecked transitions.
