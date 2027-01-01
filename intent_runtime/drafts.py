@@ -20,7 +20,8 @@ INTRODUCTION = """\
 #
 # - Replace CAPABILITY with the name of a capability in your spec.
 # - Fill in where each argument comes from: "key", or a field such as "order.sku". If the tool takes a
-#   reference number, even an optional one, give it "key", so that a check can find the step again.
+#   reference number, even an optional one, give it "key", so that a check can find the step again. If not,
+#   the key can go in a text, such as "{order.sku} (ref {key})". Lists can have values in them: ["order.sku"].
 # - Arguments with a fixed value go in constants instead, such as constants = { service = "express" }.
 # - If the capability returns values, say where they are: returns = { "order.tracking" = "number" }.
 # - A tool that changes nothing can be the check of another step. Then found is the list of what it finds. Or

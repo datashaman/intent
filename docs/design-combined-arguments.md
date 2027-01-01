@@ -1,6 +1,6 @@
 # Design: combining values in MCP arguments
 
-**Status:** accepted, including the recommendations in [§7](#7-decisions). [§8](#8-building-and-testing-it) lists the stages.
+**Status:** accepted, including the recommendations in [§7](#7-decisions). [§8](#8-building-and-testing-it) lists the stages. The first two are built, and [SPEC §9.4.2](../SPEC.md#942-mcp-tools) describes them exactly.
 
 This builds on [MCP tools as handlers](design-mcp-tools.md).
 
@@ -101,6 +101,7 @@ Some search services only find new things after a while. An empty list then does
 ## 5. What can still go wrong
 
 - **The key is visible** to anyone who can read the text. It is a random number and says nothing by itself, but it doesn't look nice in a title. A body or description is a better place.
+- **The check compares whole values.** If the step sends `"{note.title} (ref {key})"`, and the check looks for `"key"` with a tool that doesn't search inside texts, it finds nothing. Intent can't see this. Use the same text in both, or `contains_key`.
 - **The text can be cut off or changed**, for example if a title has a maximum length. Then the key may not be found. With `found`, an empty list would wrongly mean "not done".
 - **A value can change the meaning of a search.** In `"{note.title} in:title"`, the title could contain search commands. Searching for the key alone is safe.
 - **Someone can copy the key** into another issue or commit. With `found`, there are then two, and Intent can't tell. Without it, Intent still says "done", which is right unless the original is gone.

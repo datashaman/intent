@@ -165,7 +165,7 @@ class DraftTests(unittest.TestCase):
             file = Path(directory) / "handlers.toml"
             for old, new, says in (
                 ('found = ""', 'found = "parcels"', "check: a check needs found"),
-                ('reference = ""', 'reference = "key"', "arguments must be a table"),
+                ('reference = ""', 'reference = "key"', "argument reference: has no value yet"),
                 (
                     "[ship.check]",
                     'returns = { "order.tracking" = "number" }\n[ship.check]',

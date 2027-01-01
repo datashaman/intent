@@ -161,6 +161,47 @@ class ToolTests(ToolsTestCase):
         run_with_handlers(journal, "reserve_orders", load_handlers(file, self.domain))
         self.assertEqual({a.settled_by for a in journal.attempts()}, {"check"})
 
+    def test_arguments_can_be_combined(self):
+        for wanted, expected in (
+            ('"order.quantity"', 2),
+            ('"{order.quantity}"', "2"),
+            ('"{order.paid}, {stock.available}"', "true, 2"),
+            ('"{{{key}}} {{}} {order.sku}{order.sku}"', "{KEY} {} WIDGETWIDGET"),
+            ('["order.id", "order.stock", "no. {order.id}"]', ["A-small", None, "no. A-small"]),
+            ('{ "a b" = [["order.paid"]], "{key}" = "key" }', {"a b": [[True]], "{key}": "KEY"}),
+        ):
+            with self.subTest(wanted), mock.patch.object(self, "settings", self.changed('"order.id"', wanted)):
+                self.reserve()
+                key, action = self.world()[0]
+                self.assertEqual(action, f"reserve(order={expected}, stock=south)".replace("KEY", key))
+
+    def test_values_are_not_filled_in_again(self):
+        self.seed["Order"]["A-small"]["sku"] = "{key} }{"
+        for stock in self.seed["Stock"].values():
+            stock["sku"] = "{key} }{"
+        self.seed["Order"]["B-large"]["paid"] = False
+        with mock.patch.object(self, "settings", self.changed('"order.id"', '"<{order.sku}>"')):
+            self.reserve()
+        self.assertIn("order=<{key} }{>", self.world()[0][1])
+
+    def test_an_empty_field_is_never_part_of_a_text(self):
+        for wanted in ('"at {order.stock}"', '["at {order.stock}"]'):
+            with self.subTest(wanted), mock.patch.object(self, "settings", self.changed('"order.id"', wanted)):
+                _, attempt = self.reserve(error=Blocked, says="order.stock is empty, so it can't be part of a text")
+                self.assertEqual((attempt.outcome, self.world()), (NOT_DONE, []))
+
+    def test_a_check_finds_a_key_inside_a_text(self):
+        text = '{ reference = "{order.sku} ({key})" }'
+        settings = self.changed('reference = "key"', 'reference = "{order.sku} ({key})"')
+        with mock.patch.object(self, "settings", settings):
+            journal, attempt = self.reserve(then="stop", check="", error=Blocked)  # it looks for the key alone
+            self.assertEqual(attempt.outcome, NOT_DONE)
+        both = self.changed('{ reference = "key" }', text, settings)
+        with mock.patch.object(self, "settings", both):
+            journal, attempt = self.reserve(then="stop", check="")
+        self.assertEqual({a.settled_by for a in journal.attempts()}, {"check"})
+        self.assertEqual([key for key, _ in self.world()], [f"WIDGET ({a.key})" for a in journal.attempts()])
+
     def test_a_hint_can_only_make_intent_more_careful(self):
         for quirk, extra, says in (
             ("writes", "read_only = true", "says that 'book' is not read-only"),
@@ -189,8 +230,8 @@ class ToolTests(ToolsTestCase):
                 self.reserve("precise", check="", error=Blocked, says=says)
                 self.assertEqual(self.world(), [])
 
-    def changed(self, old, new):
-        settings = self.settings
+    def changed(self, old, new, settings=None):
+        settings = settings or self.settings
 
         def changed(name, *args, **options):
             text = settings(name, *args, **options)
@@ -224,6 +265,10 @@ class ToolTests(ToolsTestCase):
                     load(step, key, other=other)
         load(key, key)
         load('{ reference = "order.id", note = "key" }', key)  # under any name
+        for sent in ('"{order.id} ({key})"', '["order.id", "key"]', '[{ note = "{key}" }]'):
+            load(f"{{ reference = {sent} }}", key)
+            with self.assertRaisesRegex(DomainError, "check looks for the key"):
+                load(order, f"{{ reference = {sent} }}")
         load(key, order)
         load(order, order)  # something else may be just as good, such as one parcel per order
         load("", key, kind='command = ["./ship"]', other=f"server = {server}")  # we can't see what a command sends
@@ -235,7 +280,20 @@ class ToolTests(ToolsTestCase):
             ("server = [", "server = [3, ", "server must be a list of strings"),
             ("tool = ", "tol = ", "unknown settings: tol"),
             ('tool = "book"', "", "tool must be the name of a tool"),
-            ('"order.id"', "3", "arguments must be a table"),
+            ("arguments = {", "arguments = 3 # {", "arguments must be a table"),
+            ('"order.id"', "3", "argument order: 3 does not come from the step"),
+            ('"order.id"', "[]", r"argument order: \[\] does not come from the step"),
+            ('"order.id"', '["order.id", true]', "argument order: True does not come from the step"),
+            ('"order.id"', '[{ a = "" }]', "argument order: has no value yet"),
+            ('"order.id"', '["order.id", "bug"]', "argument order: 'bug' is not key, or a field"),
+            ('"order.id"', '{ a = "order.ID" }', "argument order: 'order.ID' is not key, or a field"),
+            ('"order.id"', '"no. {order.ID}"', "argument order: 'order.ID' is not key, or a field"),
+            ('"order.id"', '"no. { order.id }"', "argument order: ' order.id ' is not key, or a field"),
+            ('"order.id"', '"no. {}"', "argument order: '' is not key, or a field"),
+            ('"order.id"', '"no. {order.id"', "argument order: .* has a brace without a partner"),
+            ('"order.id"', '"order.id}"', "argument order: .* has a brace without a partner"),
+            ('"order.id"', '"no. {key} order.id}"', "argument order: .* has a brace without a partner"),
+            ('"order.id"', '"{{order.id}}"', "argument order: .* is a fixed value, which goes in constants"),
             ('"order.id"', '"order.ID"', "argument order: 'order.ID' is not key, or a field such as order.id"),
             ('"order.id"', '"pending"', "argument order: 'pending' is not key"),
             ("what = ", "order = ", "in both arguments and constants: order"),

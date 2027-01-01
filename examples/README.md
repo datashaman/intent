@@ -207,7 +207,11 @@ found = "parcels"  # one parcel means that it was shipped, and none that it was 
 returns = { "order.tracking" = "parcels.0.number" }
 ```
 
-`key` is different for each step, and the courier keeps it as the reference. That is how `check` finds the right parcel. Intent refuses a handlers file where `check` looks for a key that the step doesn't send. If a tool takes no reference, there is no safe way to look, and a person has to settle a lost answer.
+`key` is different for each step, and the courier keeps it as the reference. That is how `check` finds the right parcel. Intent refuses a handlers file where `check` looks for a key that the step doesn't send.
+
+Many tools take no reference, but do take a text, such as a message or a description. Then put the key in there: `message = "{order.sku} (ref {key})"`. For `check`, this needs a tool that searches inside texts. If it only compares whole values, give it exactly the same text. Otherwise it finds nothing, and Intent would do the step again.
+
+If a tool takes neither, there is no safe way to look, and a person has to settle a lost answer.
 
 Run it from the project root as before. Delete `examples/warehouse/world.json` first and use a new database, to start over:
 

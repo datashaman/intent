@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .effects import NotDone, Step, Unclear
-from .language import Domain, require
+from .language import Domain, DomainError, require
 from .mcp import NoAnswer, NotCalled, Server, ToolError, returned
 from .processes import with_output
 from .runtime import Outcome, Values
@@ -24,7 +26,7 @@ class Tool:
 
     server: tuple[str, ...]
     name: str
-    arguments: dict[str, str]  # argument -> "key", or a field of a record such as "order.sku"
+    arguments: dict[str, Any]  # argument -> where its value comes from, see `fill`
     constants: dict[str, Any]
     returns: dict[str, str]  # returned field -> where it is in the result, such as "shipments.0.number"
     found: str | None = None  # only for a check: where the list of what it found is
@@ -32,7 +34,12 @@ class Tool:
 
     @property
     def sends_key(self) -> bool:
-        return "key" in self.arguments.values()
+        return "key" in self.names
+
+    @property
+    def names(self) -> list[str]:
+        """Everything from the step that the arguments use."""
+        return [name for wanted in self.arguments.values() for name in sources(wanted)]
 
     def problem(self, tools: list[dict[str, Any]]) -> str | None:
         """What is wrong with this call, going by the server's own description of its tools."""
@@ -64,6 +71,53 @@ class Tool:
         """The returned values that are in the answer. Any that are missing are left out."""
         values = {name: look_up(answer, place) for name, place in self.returns.items()}
         return {name: value for name, value in values.items() if value is not NOTHING}
+
+
+def sources(wanted: Any) -> Iterator[str]:
+    """The names of everything that an argument is made of. Raises DomainError if it is not made properly."""
+    require(wanted != "", 'has no value yet: fill in "key", or a field such as "order.sku"')
+    if type(wanted) in (list, dict) and wanted:
+        for part in wanted.values() if type(wanted) is dict else wanted:
+            yield from sources(part)
+    elif type(wanted) is str:
+        yield from (part for part, is_name in pieces(wanted) if is_name)
+    else:
+        raise DomainError(f"{wanted!r} does not come from the step. A fixed value goes in constants")
+
+
+def fill(wanted: Any, values: Mapping[str, Any]) -> Any:
+    """The value of an argument: "order.sku" is that value itself, "{order.sku} ({key})" is text with the values in
+    it, and lists and tables can have both inside. Raises NotDone for an empty value in a text."""
+    if type(wanted) is dict:
+        return {name: fill(part, values) for name, part in wanted.items()}
+    if type(wanted) is list:
+        return [fill(part, values) for part in wanted]
+    if wanted in values:
+        return values[wanted]
+    return "".join(as_text(part, values[part]) if is_name else part for part, is_name in pieces(wanted))
+
+
+def pieces(text: str) -> list[tuple[str, bool]]:
+    """Split a text into fixed parts and names, which are marked True. Without braces, all of it is a name."""
+    if "{" not in text and "}" not in text:
+        return [(text, True)]
+    found = []
+    for part in re.split(r"(\{\{|\}\}|\{[^{}]*\})", text):
+        if part in ("{{", "}}"):
+            found.append((part[0], False))
+        elif part.startswith("{") and part.endswith("}"):
+            found.append((part[1:-1], True))
+        else:
+            require("{" not in part and "}" not in part, f"{text!r} has a brace without a partner: use {{{{ or }}}}")
+            found.append((part, False))
+    require(any(is_name for _, is_name in found), f"{text!r} is a fixed value, which goes in constants")
+    return found
+
+
+def as_text(name: str, value: Any) -> str:
+    if value is None:
+        raise NotDone(f"{name} is empty, so it can't be part of a text")
+    return json.dumps(value) if type(value) is bool else str(value)
 
 
 def as_dict(value: Any) -> dict[str, Any]:
@@ -106,10 +160,10 @@ class CallTool:
         values = {"key": step.key}
         for alias, record in step.records.items():
             values |= {f"{alias}.{name}": value for name, value in record.items()}
-        unknown = [source for source in self.tool.arguments.values() if source not in values]
+        unknown = [source for source in self.tool.names if source not in values]
         if unknown:
             raise NotDone(f"the step has no {', '.join(unknown)}")
-        arguments = {name: values[source] for name, source in self.tool.arguments.items()} | self.tool.constants
+        arguments = fill(self.tool.arguments, values) | self.tool.constants
         with tempfile.TemporaryFile() as output:
             try:
                 options = {"timeout": self.timeout, "pass_fds": [step.lock_fd], "stderr": output}
@@ -159,36 +213,40 @@ def tool_from(settings: dict[str, Any], server: tuple[str, ...], hints: dict[str
     """Read the settings of a call. Anything not about the call itself was dealt with before."""
     name = settings.get("tool")
     require(type(name) is str and name, "tool must be the name of a tool")
-    for setting in ("arguments", "returns"):
-        table = settings.get(setting, {})
-        valid = type(table) is dict and all(type(value) is str and value for value in table.values())
-        example = (
-            '{ reference = "key", sku = "order.sku" }' if setting == "arguments" else '{ "order.tracking" = "number" }'
-        )
-        require(valid, f"{setting} must be a table, such as {example}")
+    arguments, returns = settings.get("arguments", {}), settings.get("returns", {})
+    require(type(arguments) is dict, 'arguments must be a table, such as { reference = "key", sku = "order.sku" }')
+    for argument, wanted in arguments.items():
+        try:
+            list(sources(wanted))
+        except DomainError as exc:
+            raise DomainError(f"argument {argument}: {exc}") from None
+    valid = type(returns) is dict and all(type(place) is str and place for place in returns.values())
+    require(valid, 'returns must be a table, such as { "order.tracking" = "number" }')
     constants = settings.get("constants", {})
     require(type(constants) is dict, 'constants must be a table, such as { service = "express" }')
     try:
         json.dumps(constants, allow_nan=False)
     except (TypeError, ValueError):
         require(False, "constants can't contain dates, times, inf or nan")
-    arguments = settings.get("arguments", {})
     both = sorted(set(arguments) & set(constants))
     require(not both, f"in both arguments and constants: {', '.join(both)}")
     found = settings.get("found")
     if check:
         require(type(found) is str and found, 'a check needs found, such as "shipments": the list of what it finds')
-    return Tool(server, name, arguments, constants, settings.get("returns", {}), found, hints)
+    return Tool(server, name, arguments, constants, returns, found, hints)
 
 
 def check_names(tool: Tool, domain: Domain, capability: str, complete: bool) -> None:
     """Compare a call with the spec. If ``complete``, it has to return everything the capability returns."""
     cap = domain.capabilities[capability]
     known = {f"{alias}.{name}" for alias, entity in cap.parameters.items() for name in ("id", *domain.entities[entity])}
-    for argument, source in tool.arguments.items():
-        require(
-            source in known | {"key"}, f"argument {argument}: {source!r} is not key, or a field such as {min(known)}"
-        )
+    for argument, wanted in tool.arguments.items():
+        for source in sources(wanted):
+            require(
+                source in known | {"key"},
+                f"argument {argument}: {source!r} is not key, or a field such as {min(known)}. "
+                "A fixed value goes in constants",
+            )
     unknown = sorted(set(tool.returns) - set(cap.returns))
     require(not unknown, f"{capability} does not return {', '.join(unknown)}")
     missing = sorted(set(cap.returns) - set(tool.returns)) if complete else []

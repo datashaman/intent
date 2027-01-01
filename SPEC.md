@@ -590,14 +590,21 @@ returns = { "order.tracking" = "shipments.0.number" }
 |---|---|
 | `server` | Required. The program and its arguments, as for `command`. It is started for each call, and stopped after it |
 | `tool` | Required. The name of the tool |
-| `arguments` | For each argument, where its value comes from: `key`, or `alias.field` for a record the action is bound to, including `alias.id`. A null is sent as null |
+| `arguments` | For each argument, where its value comes from: `key`, or `alias.field` for a record the action is bound to, including `alias.id`. A null is sent as null. Values can also be combined, see below |
 | `constants` | Arguments with a fixed value |
 | `returns` | For each value the capability returns, where it is in the answer. All of them are required, except in a `check` |
 | `found` | Only in a `check`, and required there. Where in the answer the list of what it found is |
 
 `timeout`, `failure`, `check`, `idempotent`, `read_only` and `retries` are as in §9.4.1. The timeout covers everything from starting the server. `check` is a command, or a table with the settings above; its `server` may be left out if the step has one. A command can also have such a table as its `check`.
 
-If a `check` sends `key` to a tool, one of the step's own `arguments` MUST be `key` too (*new in v0.6.1*). Otherwise the check could never find the step, and would say that it was not done. For a step that is a command, this can't be verified, so make sure that it passes on the key.
+**Combined values** (*new since v0.6*). An argument can also be:
+
+- a **text** with names in braces, such as `"{note.title} (ref {key})"`. Each is replaced with its value: integers in decimal, and booleans as `true` or `false`. `{{` and `}}` stand for `{` and `}`. The result is always text, so `"order.quantity"` may send `2` while `"{order.quantity}"` sends `"2"`. If one of the values is null, the step is not done, and the tool is not called.
+- a **list or table**, such as `["note.file"]` or `[{ path = "note.file", content = "{note.title}" }]`. The values in it follow the same rules. It can't be empty.
+
+Everything has to come from the step. A text without names, a number or a boolean is an error, also inside a list or table. Fixed values go in `constants`.
+
+If a `check` sends `key` to a tool, by itself or in a combined value, the step's own `arguments` MUST use `key` too (*new in v0.6.1*). Otherwise the check could never find the step, and would say that it was not done. For a step that is a command, this can't be verified, so make sure that it passes on the key.
 
 The **answer** is the structured content of the result, or else its text if that is JSON. A place in it is a path such as `shipments.0.number`, or `.` for the whole answer.
 
