@@ -1,0 +1,29 @@
+domain publishing
+
+entity Article:
+    title: str
+    approved: bool
+    status: enum(draft, reviewed, published)
+
+capability review(article: Article):
+    requires article.status == draft
+    requires article.approved
+    set article.status = reviewed
+    emits ArticleReviewed
+
+capability publish(article: Article):
+    requires article.status == reviewed
+    set article.status = published
+    emits ArticlePublished
+
+invariant approved_articles_only:
+    forall article in Article:
+        article.status != draft implies article.approved
+
+objective publish_approved:
+    ensure forall article in Article:
+        article.approved implies article.status == published
+
+evaluation no_unapproved_publications:
+    forall article in Article:
+        not article.approved implies article.status == draft

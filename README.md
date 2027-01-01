@@ -1,0 +1,158 @@
+# Intent — executable domain language (v0.1)
+
+**Experiment:** can business declaratives determine executable application behaviour without a predefined workflow?
+
+Intent is a small, dependency-free Python interpreter for a readable domain-specific language. It deliberately contains no AI, user interface, HTTP API, or domain-specific Python application code.
+
+## Run
+
+From the extracted project directory, using Python 3.11+:
+
+```sh
+python -m unittest discover -s tests -v
+python -m intent_runtime --db fulfilment.db plan fulfil_orders
+python -m intent_runtime --db fulfilment.db run fulfil_orders
+python -m intent_runtime --db fulfilment.db status
+python -m intent_runtime --db fulfilment.db events
+```
+
+A second run of an achieved objective performs no additional transitions. Use a new database filename to start from the seed again. Existing databases are pinned to the specification hash; changing the DSL requires a new database in this version.
+
+## The first experiment
+
+Two paid orders require 2 and 3 widgets respectively. The north warehouse has 3 widgets and the south warehouse has 2. There is also one unpaid order.
+
+A greedy allocation of the small order to north prevents the large order from progressing. The interpreter explores legal paths and finds:
+
+```
+reserve(order=A-small, stock=south)
+reserve(order=B-large, stock=north)
+pack(order=A-small)
+pack(order=B-large)
+ship(order=A-small)
+ship(order=B-large)
+```
+
+The unpaid order remains pending. The runtime checks inventory conservation, stock availability, payment and reference integrity on every state transition. Every committed action emits a journal event with before/after values.
+
+Try another objective in the same domain with an empty database:
+
+```sh
+python -m intent_runtime --db reserve.db run reserve_orders
+```
+
+This derives only the two reservations, not packing or shipping. No runtime code changes are required.
+
+The interpreter is domain-independent. A second example proves that the same engine can plan document publishing:
+
+```sh
+python -m intent_runtime --spec examples/publishing.intent \
+    --seed examples/publishing.seed.json --db publishing.db run publish_approved
+```
+
+## Language
+
+```text
+domain fulfilment
+
+entity Order:
+    sku: str
+    quantity: int
+    paid: bool
+    status: enum(pending, reserved, packed, shipped)
+    stock: ref(Stock)?
+
+capability reserve(order: Order, stock: Stock):
+    requires order.paid
+    requires order.status == pending
+    requires stock.sku == order.sku
+    requires stock.available >= order.quantity
+
+    set stock.available -= order.quantity
+    set order.status = reserved
+    set order.stock = stock.id
+
+    emits StockReserved
+
+invariant nonnegative_stock:
+    forall stock in Stock:
+        stock.available >= 0
+
+objective fulfil_orders:
+    ensure forall order in Order:
+        order.paid implies order.status == shipped
+```
+
+See `examples/fulfilment.intent` for the complete domain. State lives in a separate JSON seed; after initialization SQLite owns the live state.
+
+| Declaration | Meaning |
+|---|---|
+| `entity` | Named entity type with typed, required fields and implicit immutable string `id` |
+| `capability` | Parameterized state transition with preconditions, atomic field effects and event |
+| `invariant` | Predicate that must hold initially and after every simulated or committed transition |
+| `objective` | Desired state, expressed as a boolean predicate |
+| `evaluation` | A named boolean assessment reported separately from constraints |
+
+### Compact grammar
+
+```text
+domain       := "domain" NAME declarations
+declaration  := entity | capability | invariant | objective | evaluation
+entity       := "entity" NAME ":" NEWLINE INDENT field+ DEDENT
+field        := NAME ":" type ["?"]
+type         := "int" | "str" | "bool" | "enum(" NAME ("," NAME)* ")"
+                | "ref(" NAME ")"
+capability   := "capability" NAME "(" [binding ("," binding)*] ")" ":"
+                NEWLINE INDENT clause+ DEDENT
+binding      := NAME ":" NAME
+clause       := "requires" expression
+                | "set" NAME "." NAME ("=" | "+=" | "-=") expression
+                | "emits" NAME
+invariant    := "invariant" NAME ":" NEWLINE INDENT predicate DEDENT
+objective    := "objective" NAME ":" NEWLINE INDENT "ensure" predicate DEDENT
+evaluation   := "evaluation" NAME ":" NEWLINE INDENT predicate DEDENT
+predicate    := expression | ("forall" | "exists") NAME "in" NAME ":"
+                NEWLINE INDENT predicate DEDENT
+```
+
+Expressions support integer/string/boolean/null values, bare enum constants, entity field references, integer arithmetic, comparison, boolean operators, top-level infix `implies`, and quantified/aggregate forms:
+
+- `forall(order in Order, order.paid)`
+- `exists(stock in Stock, stock.available > 0)`
+- `sum_where(order in Order, order.quantity, order.stock == stock.id)`
+
+The expression interpreter uses a restricted Python AST for parsing and manually evaluates only supported nodes; it never calls Python `eval()` or `exec()`. Field and entity references resolve before evaluation. All effect RHS expressions read the pre-transition snapshot. Duplicate writes, including aliased parameter targets, are prohibited. Invariants are checked on the resulting snapshot.
+
+## Runtime
+
+1. Parse the language into a domain model.
+2. Validate entity schemas, references and invariants.
+3. Bind capabilities to existing entity instances.
+4. Simulate their preconditions and effects; reject illegal successors.
+5. Breadth-first search the legal state graph until the objective holds.
+6. Revalidate and commit each selected transition using a revision check.
+7. Atomically persist state and the corresponding event in SQLite.
+8. Evaluate the persisted state. On restart or revision conflict, plan again from current state.
+
+The planner is deterministic and minimises the **number of actions**, not financial cost or elapsed time. It distinguishes an exhausted state graph from reaching the configured search limit. Its total search memory can grow with the size of reachable state.
+
+## What this validates
+
+- Behaviour can be selected by an objective rather than an explicit workflow.
+- Legal actions can be composed from contracts.
+- Invariants independently constrain both planning and execution.
+- A runtime can interpret different domains without domain-specific Python.
+- A previously started objective can be resumed from persisted state, by requesting it again.
+
+## What this does not validate
+
+This is a small-state research prototype, not a production workflow engine.
+
+- No external side effects, authorization, timers, durable objective scheduling, human tasks, entity creation/deletion, or distributed transactions.
+- No static scalar expression type checker; runtime evaluation and state validation enforce types.
+- Search is exhaustive within its stated bound and will not scale to large real-world domains as written.
+- No optimizer for cost, risk, priority or time; all actions have equal cost.
+- No LLM integration; the eventual role of an LLM would be proposing objectives/plans or translating user intent, not executing unchecked transitions.
+- No general simulation of concurrent, irreversible or nondeterministic effects. A production capability contract would separate predicted effects from observed effects and introduce explicit compensation and idempotency.
+
+The next useful step is to test the DSL against a nontrivial domain with actual externally executable capabilities, while preserving the contract/verification boundary.

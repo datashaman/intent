@@ -1,0 +1,6 @@
+{
+  "Article": {
+    "a1": {"title": "First article", "approved": true, "status": "draft"},
+    "a2": {"title": "Awaiting approval", "approved": false, "status": "draft"}
+  }
+}

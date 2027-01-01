@@ -1,0 +1,11 @@
+{
+  "Order": {
+    "A-small": {"sku": "WIDGET", "quantity": 2, "paid": true, "status": "pending", "stock": null},
+    "B-large": {"sku": "WIDGET", "quantity": 3, "paid": true, "status": "pending", "stock": null},
+    "C-unpaid": {"sku": "WIDGET", "quantity": 1, "paid": false, "status": "pending", "stock": null}
+  },
+  "Stock": {
+    "north": {"sku": "WIDGET", "capacity": 3, "available": 3},
+    "south": {"sku": "WIDGET", "capacity": 2, "available": 2}
+  }
+}

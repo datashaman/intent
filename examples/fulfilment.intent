@@ -1,0 +1,75 @@
+domain fulfilment
+
+entity Order:
+    sku: str
+    quantity: int
+    paid: bool
+    status: enum(pending, reserved, packed, shipped)
+    stock: ref(Stock)?
+
+entity Stock:
+    sku: str
+    capacity: int
+    available: int
+
+capability reserve(order: Order, stock: Stock):
+    requires order.paid
+    requires order.status == pending
+    requires stock.sku == order.sku
+    requires stock.available >= order.quantity
+
+    set stock.available -= order.quantity
+    set order.status = reserved
+    set order.stock = stock.id
+
+    emits StockReserved
+
+capability pack(order: Order):
+    requires order.status == reserved
+    set order.status = packed
+    emits OrderPacked
+
+capability ship(order: Order):
+    requires order.status == packed
+    set order.status = shipped
+    emits OrderShipped
+
+invariant positive_order_quantity:
+    forall order in Order:
+        order.quantity > 0
+
+invariant nonnegative_stock:
+    forall stock in Stock:
+        stock.capacity >= 0 and stock.available >= 0
+
+invariant inventory_conservation:
+    forall stock in Stock:
+        stock.capacity == stock.available + sum_where(order in Order, order.quantity, order.stock == stock.id)
+
+invariant pending_orders_unallocated:
+    forall order in Order:
+        order.status == pending implies order.stock == null
+
+invariant only_paid_orders_progress:
+    forall order in Order:
+        order.status != pending implies order.paid and order.stock != null
+
+invariant matching_stock:
+    forall order in Order:
+        order.stock != null implies exists(stock in Stock, stock.id == order.stock and stock.sku == order.sku)
+
+objective fulfil_orders:
+    ensure forall order in Order:
+        order.paid implies order.status == shipped
+
+objective reserve_orders:
+    ensure forall order in Order:
+        order.paid implies order.status != pending
+
+evaluation no_unpaid_shipments:
+    forall order in Order:
+        not order.paid implies order.status == pending
+
+evaluation all_paid_shipped:
+    forall order in Order:
+        order.paid implies order.status == shipped
