@@ -75,6 +75,7 @@ These options go before the command:
 | [SPEC.md](SPEC.md) | The exact rules of the language and the runtime |
 | [docs/performance.md](docs/performance.md) | How large a problem it can handle, and using the clingo solver |
 | [docs/design-real-steps.md](docs/design-real-steps.md) | Why real steps work the way they do |
+| [docs/design-returned-values.md](docs/design-returned-values.md) | Planned for v0.4: recording values that real steps return |
 
 ## Limits
 
