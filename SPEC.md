@@ -412,7 +412,20 @@ The reduced search is **depth-first**. At each state it considers only the actio
 
 Preconditions and invariants can make fills depend on each other, so the fixed order may miss a plan. If the reduced search finds none, the full breadth-first search runs, and only that search can raise `NoPlan`. The reduced search never examines more states than the full search would, so reaching `max_states` in it raises `SearchLimit` directly.
 
-`reduce=False` disables the reduced search. It can change which of several equally short plans is returned, but not whether one is found or how long it is, unless the full search would have hit `max_states`.
+`reduce=False` disables this reduced search. It can change which of several equally short plans is returned, but not whether one is found or how long it is, unless the full search would have hit `max_states`.
+
+#### 9.1.2 Optional solver
+
+With `solver="clingo"` (`--solver clingo` on the command line), a fill domain is first given to the [clingo](https://potassco.org/clingo/) answer set solver. This needs the optional `clingo` package (the `solver` extra); without it, using the solver on a fill domain raises `DomainError`. Domains that are not fill domains always use the built-in planner.
+
+clingo is asked for any **finished state**: one where every goal field is filled by an action and every invariant holds. Preconditions that read goal fields depend on the order of actions, so they are left out at this stage, which can only make more states look possible.
+
+- If there is **no** finished state, there is no plan, and `NoPlan` is raised.
+- If there is one, its fills are put in the fixed order of §9.1.1 and replayed through full transition checks ([§8](#8-transitions)). If every step is legal, that is the plan. Otherwise the built-in planner runs.
+- After `time_limit` seconds of solving (default 60), `SearchLimit` is raised.
+- clingo's integers are 32-bit. If a value computed by an invariant, precondition or effect might not fit, or if the value of a fill depends on another fill, the built-in planner runs instead.
+
+A plan is therefore always checked by this runtime. `NoPlan` is not: it relies on clingo and on the translation being correct. The plan returned can differ from the built-in planner's, but has the same length.
 
 ### 9.2 Journal
 
@@ -506,6 +519,7 @@ Out of scope for v0.1 (see the README's "What this does not validate"): entity c
 | §8 | `test_illegal_actions_never_mutate_input`, `test_invariant_independently_blocks_bad_capability`, `test_aliased_parameters_cannot_write_same_field` |
 | §9.1 | `test_planner_avoids_greedy_dead_end`, `test_legal_but_bad_decision_is_unsatisfiable`, `test_search_limit_is_not_impossibility` |
 | §9.1.1 | `ReducedSearchTests` |
+| §9.1.2 | `SolverTests`, `SolverFallbackTests` |
 | §9.2 | `test_stale_revision_and_failed_transition_have_no_events`, `test_changed_spec_cannot_reuse_old_database` |
 | §9.3 | `test_journal_restart_resumes_and_idempotent_objective` |
 | §9.4 | `AnalysisTests` (one test per classification, plus `test_every_reported_dead_end_is_real`) |

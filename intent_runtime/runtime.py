@@ -26,6 +26,7 @@ from .language import (
     is_null,
     require,
 )
+from .solver import Unsupported, finished_state
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,7 @@ class Plan:
     actions: tuple[Action, ...]
     states_examined: int
     reduced: bool = False  # found by the fill-order reduced search (see fill_order)
+    solver: str = "builtin"  # "clingo" if that solver chose the fills (states_examined is then 0)
 
 
 class NoPlan(DomainError):
@@ -217,7 +219,18 @@ def filling_actions(domain: Domain, state: State, fillers: dict[Fill, list[tuple
             return
 
 
-def plan(domain: Domain, start: State, objective: str, max_states: int = 10000, reduce: bool = True) -> Plan:
+SOLVERS = ("builtin", "clingo")
+
+
+def plan(
+    domain: Domain,
+    start: State,
+    objective: str,
+    max_states: int = 10000,
+    reduce: bool = True,
+    solver: str = "builtin",
+    time_limit: float = 60,
+) -> Plan:
     """Shortest legal plan. Every step is a checked, legal transition.
 
     In a fill domain (see fill_order) goal fields are first tried in one fixed order, depth-first, instead
@@ -225,13 +238,22 @@ def plan(domain: Domain, start: State, objective: str, max_states: int = 10000, 
     that search may miss plans: if it finds none, the full breadth-first search decides. Hitting the limit
     is final, because the reduced search never examines more states than the full one: it visits a subset
     of the incomplete states, and breadth-first visits all of those before any complete state.
+
+    With ``solver="clingo"``, fill domains are first given to clingo for up to ``time_limit`` seconds (see
+    solve_fills). Everything else, including any fill domain it cannot settle, uses the search above.
     """
     require(max_states > 0, "Search limit must be positive")
     require(objective in domain.objectives, f"Unknown objective: {objective}")
     validate_state(domain, start)
+    require(solver in SOLVERS, f"Unknown solver: {solver}")
+    require(time_limit > 0, "Time limit must be positive")
     examined = 0
-    fillers = fill_order(domain, objective) if reduce else None
-    if fillers is not None:
+    fillers = fill_order(domain, objective)
+    if solver == "clingo" and fillers is not None:
+        solved = solve_fills(domain, start, objective, fillers, time_limit)
+        if solved is not None:
+            return solved
+    if reduce and fillers is not None:
 
         def fills(state: State):
             return filling_actions(domain, state, fillers)
@@ -243,6 +265,41 @@ def plan(domain: Domain, start: State, objective: str, max_states: int = 10000, 
             examined = exc.states_examined
     found = search(domain, start, objective, max_states, lambda state: actions(domain, state))
     return replace(found, states_examined=examined + found.states_examined)
+
+
+def solve_fills(domain: Domain, start: State, objective: str, fillers, time_limit: float) -> Plan | None:
+    """Plan a fill domain with clingo. None means it could not settle the matter, so search instead.
+
+    The plan is replayed here, so a wrong translation cannot produce an illegal one. NoPlan is different:
+    it rests on the solver and the translation, since there is nothing to replay.
+    """
+    if achieved(domain, start, objective):
+        return Plan((), 0, solver="clingo")
+    try:
+        fills = finished_state(domain, start, fillers, time_limit)
+    except Unsupported:
+        return None
+    except TimeoutError:
+        raise SearchLimit(f"clingo stopped after {time_limit:g} seconds") from None
+    if fills is None:
+        raise NoPlan("No legal plan: clingo found no legal state in which the objective holds")
+
+    def position(action: Action) -> tuple[str, str, str]:  # the same fixed order as filling_actions
+        target = domain.capabilities[action.capability].effects[0].target
+        alias, name = target.split(".")
+        return domain.capabilities[action.capability].parameters[alias], name, dict(action.bindings)[alias]
+
+    steps = sorted(
+        (Action(cap, tuple(zip(domain.capabilities[cap].parameters, ids, strict=True))) for cap, ids in fills),
+        key=position,
+    )
+    state = start
+    try:
+        for step in steps:
+            state, _ = transition(domain, state, step)
+    except Rejected:
+        return None  # a legal finished state, but not reachable in this order
+    return Plan(tuple(steps), 0, solver="clingo") if achieved(domain, state, objective) else None
 
 
 def search(domain: Domain, start: State, objective: str, max_states: int, successors, depth_first=False) -> Plan:
@@ -481,13 +538,20 @@ class Journal:
         self.close()
 
 
-def run(journal: Journal, objective: str, max_states: int = 10000, max_conflicts: int = 3) -> list[Action]:
+def run(
+    journal: Journal,
+    objective: str,
+    max_states: int = 10000,
+    max_conflicts: int = 3,
+    solver: str = "builtin",
+    time_limit: float = 60,
+) -> list[Action]:
     """Resume from durable state and replan after concurrent modifications."""
     committed = []
     conflicts = 0
     while True:
         revision, state = journal.snapshot()
-        proposed = plan(journal.domain, state, objective, max_states)
+        proposed = plan(journal.domain, state, objective, max_states, solver=solver, time_limit=time_limit)
         if not proposed.actions:
             return committed
         try:

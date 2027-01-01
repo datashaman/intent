@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import __version__
 from .language import DomainError, parse
-from .runtime import Journal, achieved, analyse, evaluations, plan, run, validate_state
+from .runtime import SOLVERS, Journal, achieved, analyse, evaluations, plan, run, validate_state
 
 
 def seed_for(spec: Path) -> Path:
@@ -60,6 +60,13 @@ def main() -> int:
     for name in ("plan", "run"):
         cmd = sub.add_parser(name)
         cmd.add_argument("objective")
+        cmd.add_argument(
+            "--solver",
+            choices=SOLVERS,
+            default="builtin",
+            help="clingo: use it where every step fills an empty field, the built-in planner elsewhere",
+        )
+        cmd.add_argument("--time-limit", type=float, default=60, metavar="S", help="seconds for clingo (default 60)")
     analyse_cmd = sub.add_parser(
         "analyse",
         aliases=["analyze"],
@@ -83,16 +90,21 @@ def main() -> int:
         with Journal(args.db, source, domain, seed) as journal:
             revision, state = journal.snapshot()
             if args.command == "plan":
-                proposed = plan(domain, state, args.objective, args.max_states)
+                proposed = plan(
+                    domain, state, args.objective, args.max_states, solver=args.solver, time_limit=args.time_limit
+                )
                 output = {
                     "at_revision": revision,
                     "objective": args.objective,
                     "states_examined": proposed.states_examined,
                     "reduced": proposed.reduced,
+                    "solver": proposed.solver,
                     "plan": [str(a) for a in proposed.actions],
                 }
             elif args.command == "run":
-                committed = run(journal, args.objective, args.max_states)
+                committed = run(
+                    journal, args.objective, args.max_states, solver=args.solver, time_limit=args.time_limit
+                )
                 revision, state = journal.snapshot()
                 output = {
                     "revision": revision,

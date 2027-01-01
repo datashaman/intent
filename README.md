@@ -101,9 +101,20 @@ Rostering only ever fills empty fields, so every complete roster takes the same 
 
 These rosters needed no backtracking; harder ones can take exponentially longer. Three things still scale badly:
 
-- **Impossible rosters.** Proving there is no plan needs the full search. With too few senior shifts available, 4 days and 4 workers took 2,847 states and 6 s, and 5 workers hit the 10,000-state limit.
+- **Impossible rosters**, unless you use clingo (below). Proving there is no plan needs the full search. With too few senior shifts available, 4 days and 4 workers took 2,847 states and 6 s, and 5 workers hit the 10,000-state limit.
 - **Other domains**, such as fulfilment, which don't only fill empty fields.
 - **`analyse`**, which always explores the whole state graph.
+
+### Using clingo
+
+For domains that only fill empty fields, you can hand the search to [clingo](https://potassco.org/clingo/), an established solver. It is an optional extra; the core still has no dependencies.
+
+```sh
+pip install -e '.[solver]'
+intent --spec examples/rostering.intent --db roster.db run roster_filled --solver clingo
+```
+
+It is quick to show that a roster is impossible, which is the built-in planner's weak spot. Other domains, such as fulfilment, ignore the option and use the built-in planner. Every step of a plan is still checked here before it is committed; an "impossible" answer relies on clingo. See [SPEC.md §9.1.2](SPEC.md#912-optional-solver).
 
 ## Language
 
@@ -209,4 +220,4 @@ This is a small-state research prototype, not a production workflow engine.
 - No LLM integration; the eventual role of an LLM would be proposing objectives/plans or translating user intent, not executing unchecked transitions.
 - No general simulation of concurrent, irreversible or nondeterministic effects. A production capability contract would separate predicted effects from observed effects and introduce explicit compensation and idempotency.
 
-Useful next steps are faster search for the cases above, for example by handing it to an existing solver while this runtime keeps checking every step, and then externally executable capabilities, preserving the contract/verification boundary throughout.
+Useful next steps are faster search for domains like fulfilment, where independent orders are interleaved in every possible way, and then externally executable capabilities, preserving the contract/verification boundary throughout.

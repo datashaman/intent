@@ -34,6 +34,26 @@ jobs:
       - name: Check formatting
         run: ruff format --check --diff .
 
+  solver:
+    name: Optional solver
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install package with clingo
+        run: python -m pip install '.[solver]'
+
+      # Without this, a broken install would silently skip the solver tests.
+      - name: Check that clingo is available
+        run: python -c 'import clingo; print(clingo.__version__)'
+
+      - name: Run tests
+        run: python -W error -m unittest -v
+
   test:
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest

@@ -1,4 +1,6 @@
 import copy
+import importlib.util
+import itertools
 import json
 import random
 import sqlite3
@@ -7,9 +9,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from intent_runtime.language import DomainError, Rejected, evaluate, expression, parse
 from intent_runtime.runtime import (
+    SOLVERS,
     Action,
     Conflict,
     DeadEnd,
@@ -26,6 +30,7 @@ from intent_runtime.runtime import (
     transition,
     validate_state,
 )
+from intent_runtime.solver import finished_state
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -38,6 +43,18 @@ def load(name="fulfilment"):
 
 def action(cap, **bindings):
     return Action(cap, tuple(bindings.items()))
+
+
+def random_roster(rng):
+    """Four shifts over two days for three workers; about half of these are impossible."""
+    workers = {f"w{i}": {"senior": rng.random() < 0.5, "max_shifts": rng.randint(1, 2)} for i in range(3)}
+    shifts = {
+        f"d{day}-{period}": {"day": day, "period": period, "needs_senior": rng.random() < 0.5, "worker": None}
+        for day in (1, 2)
+        for period in ("morning", "night")
+    }
+    leave = {"l": {"worker": rng.choice(list(workers)), "day": rng.randint(1, 2)}}
+    return {"Worker": workers, "Shift": shifts, "Leave": leave}
 
 
 class RuntimeTests(unittest.TestCase):
@@ -570,19 +587,7 @@ objective filled:
         _, domain, _ = load("rostering")
         rng, outcomes = random.Random(0), set()
         for case in range(25):
-            workers = {f"w{i}": {"senior": rng.random() < 0.5, "max_shifts": rng.randint(1, 2)} for i in range(3)}
-            shifts = {
-                f"d{day}-{period}": {
-                    "day": day,
-                    "period": period,
-                    "needs_senior": rng.random() < 0.5,
-                    "worker": None,
-                }
-                for day in (1, 2)
-                for period in ("morning", "night")
-            }
-            leave = {"l": {"worker": rng.choice(list(workers)), "day": rng.randint(1, 2)}}
-            state = {"Worker": workers, "Shift": shifts, "Leave": leave}
+            state = random_roster(rng)
             with self.subTest(case=case):
                 lengths, examined = [], []
                 for reduce in (True, False):
@@ -603,6 +608,168 @@ objective filled:
                     self.assertLessEqual(*examined)
                 outcomes.add(lengths[0])
         self.assertEqual(outcomes, {None, 4})  # the sample covers both possible and impossible rosters
+
+
+@unittest.skipUnless(importlib.util.find_spec("clingo"), "clingo is not installed")
+class SolverTests(unittest.TestCase):
+    """SPEC 9.1.2. "No plan" from clingo cannot be replayed, so its translation is tested against evaluate()."""
+
+    MIXED = """domain mixed
+entity Item:
+    n: int
+    m: int?
+    b: bool
+    e: enum(red, blue)
+    t: str
+    r: ref(Item)?
+entity Slot:
+    value: int?
+    who: ref(Item)?
+capability size(s: Slot, i: Item):
+    requires s.value == null
+    set s.value = i.n * 2 - 3
+    emits Sized
+capability assign(s: Slot, i: Item):
+    requires s.who == null
+    requires i.b or s.id == 'a'
+    set s.who = i.id
+    emits Assigned
+objective done:
+    ensure forall(s in Slot, s.value != null) and forall(s in Slot, s.who != null)
+"""
+    INVARIANTS = [
+        "forall(s in Slot, implies(s.value != null, s.value > 0))",
+        "sum_where(s in Slot, s.value, s.value != null) == 2",
+        "sum_where(s in Slot, s.value, s.value != null and s.value < 0) < -1",
+        "sum_where(i in Item, i.n, sum_where(s in Slot, 1, s.who == i.id) == 1) >= 2",
+        "sum_where(s in Slot, sum_where(i in Item, i.n * i.n, i.id == s.who), true) <= 4",
+        "0 <= sum_where(s in Slot, 1, s.who == 'i') < 2",
+        "exists(s in Slot, exists(i in Item, s.who == i.id and i.e == blue))",
+        "forall(s in Slot, exists(i in Item, s.who == i.id and (i.t == 'q\"\u00e9' or not i.b)))",
+        "forall(s in Slot, forall(o in Slot, s.id == o.id or s.who != o.who))",
+        "forall(i in Item, (i.n > 0) == exists(s in Slot, s.who == i.id))",
+        "forall(i in Item, i.r == null or exists(s in Slot, s.who == i.r))",
+        "forall(i in Item, implies(i.m != null and i.m > 0, not exists(s in Slot, s.who == i.id)))",
+        "exists(i in Item, i.m == null) or sum_where(i in Item, -i.m, i.m != null) > 0",
+        "exists(s in Slot, s.id == 'a' and s.who == 'j') != true",
+    ]
+
+    def test_translation_agrees_with_evaluate(self):
+        rng, seen = random.Random(0), set()
+        for invariant in self.INVARIANTS:
+            domain = parse(self.MIXED + f"invariant i:\n    {invariant}\n")
+            fillers = fill_order(domain, "done")
+            for case in range(12):
+                items = {
+                    key: {
+                        "n": rng.randint(-1, 3),
+                        "m": rng.choice([None, -2, 2]),
+                        "b": rng.random() < 0.7,
+                        "e": rng.choice(["red", "blue"]),
+                        "t": rng.choice(["i", 'q"\u00e9']),
+                        "r": rng.choice([None, "i"]),
+                    }
+                    for key in ("i", "j")
+                }
+                slots = {key: {"value": None, "who": rng.choice([None, "i"])} for key in "ab"[: rng.randint(0, 2)]}
+                state = {"Item": items, "Slot": slots}
+                # Brute force: every way of filling the slots that the preconditions allow.
+                choices = [
+                    itertools.product(
+                        {item["n"] * 2 - 3 for item in items.values()},
+                        [slot["who"]] if slot["who"] else [i for i in items if items[i]["b"] or name == "a"],
+                    )
+                    for name, slot in slots.items()
+                ]
+                finished = (
+                    {"Item": items, "Slot": {s: {"value": v, "who": w} for s, (v, w) in zip(slots, c, strict=True)}}
+                    for c in itertools.product(*choices)
+                )
+                expected = any(evaluate(domain.invariants["i"], domain, f) for f in finished)
+                with self.subTest(invariant=invariant, case=case):
+                    self.assertEqual(finished_state(domain, state, fillers, 10) is not None, expected)
+                seen.add((invariant, expected))
+        self.assertGreater(len(seen), 1.5 * len(self.INVARIANTS))  # most invariants saw both answers
+
+    def test_agrees_with_builtin_planner_on_random_rosters(self):
+        _, domain, _ = load("rostering")
+        rng, outcomes = random.Random(1), set()
+        for case in range(40):
+            state = random_roster(rng)
+            lengths = []
+            for solver in SOLVERS:
+                try:
+                    lengths.append(len(plan(domain, state, "roster_filled", solver=solver).actions))
+                except NoPlan:
+                    lengths.append(None)
+            with self.subTest(case=case):
+                self.assertEqual(*lengths)
+            outcomes.add(lengths[0])
+        self.assertEqual(outcomes, {None, 4})
+
+    def test_settles_an_impossible_roster_the_builtin_planner_cannot(self):
+        _, domain, seed = load("rostering")
+        found = plan(domain, seed, "roster_filled", solver="clingo")
+        self.assertEqual((found.solver, len(found.actions)), ("clingo", 6))
+        workers = {f"w{i}": {"senior": i < 4, "max_shifts": 1 if i < 4 else 3} for i in range(10)}
+        shifts = {
+            f"d{day}-{period}": {"day": day, "period": period, "needs_senior": period == "night", "worker": None}
+            for day in range(1, 8)
+            for period in ("morning", "night")
+        }
+        state = {"Worker": workers, "Shift": shifts, "Leave": {}}
+        with self.assertRaises(SearchLimit):
+            plan(domain, state, "roster_filled", max_states=200)
+        with self.assertRaisesRegex(NoPlan, "clingo"):
+            plan(domain, state, "roster_filled", solver="clingo")
+
+    def test_uses_the_builtin_planner_when_clingo_cannot_settle_it(self):
+        ordered = (
+            "invariant a_goes_last:\n    forall slot in Slot:\n"
+            "        slot.id == 'a' and slot.value != null implies forall(o in Slot, o.value != null)\n"
+        )
+        slots = {name: {"value": None} for name in "abc"}
+        for label, source, size in [
+            ("order matters", ReducedSearchTests.SLOTS + ordered, 1),
+            ("integers too large", ReducedSearchTests.SLOTS, 2**31),
+        ]:
+            with self.subTest(label):
+                found = plan(parse(source), {"Slot": slots, "Filler": {"x": {"size": size}}}, "filled", solver="clingo")
+                self.assertEqual((found.solver, len(found.actions)), ("builtin", 3))
+
+    def test_run_from_the_command_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            arguments = ["--spec", ROOT / "examples" / "rostering.intent", "--db", Path(directory) / "r.db"]
+            for command, key in (("plan", "solver"), ("run", "achieved")):
+                result = CommandLineTests.intent(
+                    self, *arguments, command, "roster_filled", "--solver", "clingo", cwd=ROOT
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)[key], {"solver": "clingo", "achieved": True}[key])
+
+
+class SolverFallbackTests(unittest.TestCase):
+    """Behaviour that must hold whether or not clingo is installed."""
+
+    def test_other_domains_never_need_clingo(self):
+        _, domain, seed = load()
+        with mock.patch.dict(sys.modules, {"clingo": None}):
+            found = plan(domain, seed, "fulfil_orders", solver="clingo")
+        self.assertEqual((found.solver, found.actions), ("builtin", plan(domain, seed, "fulfil_orders").actions))
+
+    def test_missing_clingo_timeouts_and_bad_options_are_clear_errors(self):
+        _, domain, seed = load("rostering")
+        with mock.patch.dict(sys.modules, {"clingo": None}), self.assertRaisesRegex(DomainError, "pip install"):
+            plan(domain, seed, "roster_filled", solver="clingo")
+        with (
+            mock.patch("intent_runtime.runtime.finished_state", side_effect=TimeoutError),
+            self.assertRaisesRegex(SearchLimit, "60 seconds"),
+        ):
+            plan(domain, seed, "roster_filled", solver="clingo")
+        with self.assertRaisesRegex(DomainError, "Unknown solver"):
+            plan(domain, seed, "roster_filled", solver="magic")
+        with self.assertRaisesRegex(DomainError, "Time limit"):
+            plan(domain, seed, "roster_filled", solver="clingo", time_limit=0)
 
 
 if __name__ == "__main__":
