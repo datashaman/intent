@@ -81,7 +81,7 @@ jobs:
           set -euo pipefail
           db="$RUNNER_TEMP/fulfilment.db"
           intent --version
-          intent check examples/*.intent examples/*/*.intent >/dev/null
+          intent check examples/*.intent examples/*/*.intent release/*.intent >/dev/null
           intent --db "$db" plan fulfil_orders
           intent --db "$db" run fulfil_orders | python -c 'import json,sys; r=json.load(sys.stdin); assert r["achieved"] and len(r["executed"]) == 6, r'
           intent --db "$db" run fulfil_orders | python -c 'import json,sys; r=json.load(sys.stdin); assert r["executed"] == [], r'

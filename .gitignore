@@ -10,3 +10,6 @@ __pycache__/
 build/
 dist/
 examples/warehouse/world.json
+
+# Each release has its own directory, such as release/v0.5.0
+release/v*/

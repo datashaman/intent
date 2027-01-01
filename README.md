@@ -73,6 +73,7 @@ These options go before the command:
 |---|---|
 | [examples/README.md](examples/README.md) | Start here: each example, and what it shows |
 | [SPEC.md](SPEC.md) | The exact rules of the language and the runtime |
+| [release/README.md](release/README.md) | How this project publishes its own releases with Intent |
 | [docs/performance.md](docs/performance.md) | How large a problem it can handle, and using the clingo solver |
 | [docs/design-real-steps.md](docs/design-real-steps.md) | Why real steps work the way they do |
 | [docs/design-returned-values.md](docs/design-returned-values.md) | Why rules can't read the values that real steps return |

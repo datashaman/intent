@@ -1,0 +1,38 @@
+# What to run for each capability in release.intent. Commands run in this directory.
+#
+# If an answer is lost, "find" says whether the step happened. For bump, run_check and wait_for_ci it
+# always says "not-done", because doing those again is fine.
+
+[bump]
+command = ["python3", "release.py", "bump"]
+check = ["python3", "release.py", "find", "bump"]
+failure = "not-done"
+
+[run_check]
+command = ["python3", "release.py", "run_check"]
+check = ["python3", "release.py", "find", "run_check"]
+failure = "not-done"
+timeout = 600
+
+[commit]
+command = ["python3", "release.py", "commit"]
+check = ["python3", "release.py", "find", "commit"]
+failure = "not-done"
+
+[push]
+command = ["python3", "release.py", "push"]
+check = ["python3", "release.py", "find", "push"]
+
+[wait_for_ci]
+command = ["python3", "release.py", "wait_for_ci"]
+check = ["python3", "release.py", "find", "wait_for_ci"]
+failure = "not-done"
+timeout = 1800
+
+[tag]
+command = ["python3", "release.py", "tag"]
+check = ["python3", "release.py", "find", "tag"]
+
+[publish]
+command = ["python3", "release.py", "publish"]
+check = ["python3", "release.py", "find", "publish"]

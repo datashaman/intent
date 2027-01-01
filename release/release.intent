@@ -1,0 +1,81 @@
+# Publishing a release of this project. See README.md in this directory.
+domain release
+
+# A release is named by its tag, such as v0.5.0.
+entity Release:
+    # The commit it was prepared from, and the one that gets the tag.
+    base: str?
+    commit: str?
+    pushed: bool
+    # The CI run that passed.
+    ci: str?
+    tagged: bool
+    # The release page.
+    url: str?
+
+# Something that must be in order before the release is committed.
+entity Check:
+    passed: bool
+
+# What each step needs in order to work.
+
+capability bump(release: Release):
+    requires release.base == null
+    returns release.base
+    emits VersionBumped
+
+capability run_check(release: Release, check: Check):
+    requires release.base != null
+    requires not check.passed
+    set check.passed = true
+    emits CheckPassed
+
+capability commit(release: Release):
+    requires release.base != null
+    requires release.commit == null
+    returns release.commit
+    emits VersionCommitted
+
+capability push(release: Release):
+    requires release.commit != null
+    requires not release.pushed
+    set release.pushed = true
+    emits VersionPushed
+
+capability wait_for_ci(release: Release):
+    requires release.pushed
+    requires release.ci == null
+    returns release.ci
+    emits CiPassed
+
+capability tag(release: Release):
+    requires release.commit != null
+    requires not release.tagged
+    set release.tagged = true
+    emits ReleaseTagged
+
+capability publish(release: Release):
+    requires release.tagged
+    requires release.url == null
+    returns release.url
+    emits ReleasePublished
+
+# What we insist on, even though the steps would work without it.
+
+invariant only_checked_versions_are_committed:
+    forall release in Release:
+        release.commit != null implies not exists(check in Check, not check.passed)
+
+invariant only_versions_that_passed_ci_are_tagged:
+    forall release in Release:
+        release.tagged implies release.ci != null
+
+# Everything up to here can still be put right with another commit.
+objective candidate:
+    ensure forall release in Release:
+        release.ci != null
+
+# This is public, and a tag should never move.
+objective published:
+    ensure forall release in Release:
+        release.url != null
