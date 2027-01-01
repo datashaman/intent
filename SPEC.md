@@ -1,4 +1,4 @@
-# Intent language specification — v0.2 (draft)
+# Intent language specification — v0.3 (draft)
 
 This document defines the Intent language and the runtime semantics of the reference interpreter (`intent_runtime`). Where this document and the implementation disagree, that is a bug in one of them. [§10](#10-limitations-and-out-of-scope) lists deliberate limitations.
 
@@ -469,7 +469,7 @@ Running an objective that already holds commits nothing. A run interrupted part-
 
 ### 9.4 Real steps
 
-*New since v0.2.0.* From Python (`intent_runtime.effects`), `run_with_handlers(journal, objective, handlers)` runs an objective as in [§9.3](#93-running-an-objective), but performs each action for real. The action's effects ([§8](#8-transitions)) are then a prediction, recorded once the step is done. On the command line, `intent run OBJECTIVE --handlers FILE` does the same with commands ([§9.4.1](#941-handlers-file)).
+*New in v0.3.* From Python (`intent_runtime.effects`), `run_with_handlers(journal, objective, handlers)` runs an objective as in [§9.3](#93-running-an-objective), but performs each action for real. The action's effects ([§8](#8-transitions)) are then a prediction, recorded once the step is done. On the command line, `intent run OBJECTIVE --handlers FILE` does the same with commands ([§9.4.1](#941-handlers-file)).
 
 Every capability MUST have a `Handler` or be marked `RECORD_ONLY`, which commits the action as in §9.2 and does nothing else. This is checked before anything runs.
 
@@ -582,7 +582,7 @@ All errors derive from `DomainError` (itself a `ValueError`):
 
 ## 10. Limitations and out of scope
 
-Deliberate limitations of v0.2:
+Deliberate limitations of v0.3:
 
 1. **Null guards are syntactic.** Only direct `alias.field == null` / `!= null` comparisons count as guards ([§5.4](#54-null-guards)). A guard expressed any other way, such as `t.priority >= 0` or an `exists(…)`, does not make a field non-null, and guard knowledge does not flow out of a quantifier into the expression around it.
 2. **Enum constants share one namespace for lookup.** A bare name resolves to a constant if *any* enum declares it; static typing then checks it against the field it is compared with or assigned to.
@@ -590,7 +590,7 @@ Deliberate limitations of v0.2:
 4. **No trailing comments.** `#` starts a comment only at the beginning of a line.
 5. **Expressions fit on one line.** Only block quantifiers ([§3.6](#36-predicate-blocks)) span lines.
 
-Out of scope for v0.2 (see the README's "What this does not validate"): entity creation and deletion, authorization, timers, human tasks, and action costs or priorities.
+Out of scope for v0.3 (see the README's "What this does not validate"): entity creation and deletion, authorization, timers, human tasks, and action costs or priorities.
 
 ## 11. Conformance
 
