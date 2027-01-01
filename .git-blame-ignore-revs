@@ -1,0 +1,5 @@
+# Commits hidden from `git blame`: bulk reformatting only.
+# Enable locally with: git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# Configure Ruff and apply formatting
+dbf363a775fed0bc940373617ed03e688fee5d7b
