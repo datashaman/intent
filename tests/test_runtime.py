@@ -1,6 +1,8 @@
 import copy
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -409,6 +411,64 @@ class AnalysisTests(unittest.TestCase):
             analyse(domain, seed, "fulfil_orders", max_states=5)
         with self.assertRaisesRegex(DomainError, "Unknown objective"):
             analyse(domain, seed, "nope")
+
+
+class CommandLineTests(unittest.TestCase):
+    def intent(self, *args, cwd):
+        return subprocess.run(
+            [sys.executable, "-m", "intent_runtime", *map(str, args)],
+            cwd=cwd,
+            env={"PYTHONPATH": str(ROOT)},
+            capture_output=True,
+            text=True,
+        )
+
+    def test_check_validates_specs_and_sibling_seeds_without_a_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.intent("check", *sorted((ROOT / "examples").glob("*.intent")), cwd=directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertTrue(report["ok"])
+            self.assertEqual([c["domain"] for c in report["checked"]], ["fulfilment", "publishing"])
+            self.assertTrue(all(c["seed"].endswith(".seed.json") for c in report["checked"]))
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_check_reports_each_failure_and_exits_nonzero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            broken = Path(directory) / "broken.intent"
+            broken.write_text(load()[0].replace("requires order.paid", "requires order.quantity"))
+            lone = Path(directory) / "lone.intent"
+            lone.write_text((ROOT / "examples" / "publishing.intent").read_text())
+            result = self.intent("check", broken, lone, cwd=directory)
+            self.assertEqual(result.returncode, 1)
+            report = json.loads(result.stdout)
+            self.assertEqual([c["spec"] for c in report["checked"]], [str(lone)])
+            self.assertIsNone(report["checked"][0]["seed"])
+            self.assertIn("Line 15: Expected bool, got int", report["failed"][0]["error"])
+            self.assertIn("broken.intent", result.stderr)
+
+    def test_check_validates_an_explicit_seed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            seed = load()[2]
+            seed["Stock"]["north"]["available"] = -1
+            bad_seed = Path(directory) / "bad.json"
+            bad_seed.write_text(json.dumps(seed))
+            result = self.intent("--seed", bad_seed, "check", ROOT / "examples" / "fulfilment.intent", cwd=directory)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("nonnegative_stock", result.stderr)
+
+    def test_seed_defaults_to_the_spec_sibling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            spec = ROOT / "examples" / "publishing.intent"
+            result = self.intent("--spec", spec, "--db", Path(directory) / "p.db", "run", "publish_approved", cwd=ROOT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(json.loads(result.stdout)["achieved"])
+
+    def test_version(self):
+        from intent_runtime import __version__
+
+        result = self.intent("--version", cwd=ROOT)
+        self.assertEqual(result.stdout.strip(), f"intent {__version__}")
 
 
 if __name__ == "__main__":

@@ -19,6 +19,12 @@ python -m intent_runtime --db fulfilment.db events
 python -m intent_runtime --db fulfilment.db analyse fulfil_orders
 ```
 
+`check` parses and type-checks specs without touching a database, and validates each spec's seed if one sits next to it. Use it in an editor or CI:
+
+```sh
+python -m intent_runtime check examples/*.intent
+```
+
 `analyse` (or `analyze`) tells you whether an objective needs a planner at all. It explores every reachable state and classifies the objective:
 - **forced**: exactly one legal action at each step, so it's really a script;
 - **free**: several orders work and none fails, so a dependency graph would do;
@@ -26,7 +32,7 @@ python -m intent_runtime --db fulfilment.db analyse fulfil_orders
 
 `fulfil_orders` is constrained: reserving the small order from north first is legal but fatal. `publish_approved` is forced (review, then publish). See [SPEC.md §9.4](SPEC.md#94-analysis).
 
-Optionally, `pip install -e .` (in a virtualenv) also installs an `intent` command that is the same as `python -m intent_runtime`. The default `--spec` and `--seed` paths are relative, so run it from the project root or pass them explicitly. Generated `*.db` files are git-ignored.
+Optionally, `pip install -e .` (in a virtualenv) also installs an `intent` command that is the same as `python -m intent_runtime`. `--spec` defaults to `examples/fulfilment.intent`, and `--seed` defaults to the file next to the spec with `.intent` replaced by `.seed.json`, so `--spec examples/publishing.intent` is enough to run the publishing example. `intent --version` prints the version. Generated `*.db` files are git-ignored.
 
 CI also lints and checks formatting with [Ruff](https://docs.astral.sh/ruff/) (configured in `pyproject.toml`). To match it locally: `pip install ruff==0.17.8`, then `ruff check .` and `ruff format .`.
 
@@ -60,8 +66,7 @@ This derives only the two reservations, not packing or shipping. No runtime code
 The interpreter is domain-independent. A second example proves that the same engine can plan document publishing:
 
 ```sh
-python -m intent_runtime --spec examples/publishing.intent \
-    --seed examples/publishing.seed.json --db publishing.db run publish_approved
+python -m intent_runtime --spec examples/publishing.intent --db publishing.db run publish_approved
 ```
 
 ## Language
