@@ -79,6 +79,7 @@ These options go before the command:
 | [docs/design-real-steps.md](docs/design-real-steps.md) | Why real steps work the way they do |
 | [docs/design-returned-values.md](docs/design-returned-values.md) | Why rules can't read the values that real steps return |
 | [docs/design-mcp-tools.md](docs/design-mcp-tools.md) | Why steps that call MCP tools work the way they do |
+| [docs/design-combined-arguments.md](docs/design-combined-arguments.md) | How more MCP tools could be used safely (not built yet) |
 
 ## Limits
 
