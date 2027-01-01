@@ -64,3 +64,8 @@ jobs:
           intent --spec examples/publishing.intent --seed examples/publishing.seed.json \
             --db "$RUNNER_TEMP/publishing.db" run publish_approved \
             | python -c 'import json,sys; r=json.load(sys.stdin); assert r["achieved"], r'
+          intent --db "$RUNNER_TEMP/analyse.db" analyse fulfil_orders \
+            | python -c 'import json,sys; r=json.load(sys.stdin); assert r["classification"] == "constrained", r'
+          intent --spec examples/publishing.intent --seed examples/publishing.seed.json \
+            --db "$RUNNER_TEMP/analyse-publishing.db" analyze publish_approved \
+            | python -c 'import json,sys; r=json.load(sys.stdin); assert r["classification"] == "forced", r'

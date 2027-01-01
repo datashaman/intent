@@ -422,7 +422,33 @@ Rules:
 
 Running an objective that already holds commits nothing. A run interrupted part-way can be resumed by running the same objective again.
 
-### 9.4 Error classes
+### 9.4 Analysis
+
+`analyse(S, objective, max_states)` reports how much an objective actually needs planning. It answers the question: could the right order have been written down in advance?
+
+It explores the **whole** graph of states reachable from `S` by legal actions, in the same breadth-first order as [§9.1](#91-planning). It does not expand states where the objective holds, because execution stops there. If the graph has more than `max_states` states, it raises `SearchLimit`. It never classifies from a partial graph.
+
+Definitions:
+
+- A state is **live** if some sequence of legal actions leads from it to a state where the objective holds. Every state where the objective holds is live.
+- A **decision point** is a live state, where the objective does not yet hold, with more than one legal action.
+- A **dead-end action** is a legal action from a live state to a state that is not live. It is reported with the shortest action sequence from `S` to the state it is taken from. Actions taken from states that are already dead are not reported.
+
+Classification, checked in this order:
+
+| Classification | Condition | Meaning |
+|---|---|---|
+| `achieved` | the objective holds in `S` | nothing to do |
+| `unsatisfiable` | `S` is not live | no plan exists (what `plan` reports as `NoPlan`) |
+| `constrained` | at least one dead-end action | a legal choice can make the objective unreachable: planning is needed |
+| `free` | no dead ends, at least one decision point | several orders work and none fails: a dependency graph would do |
+| `forced` | no dead ends, no decision points | exactly one legal action at each step: the objective is a script |
+
+The result also contains the number of explored and live states, the number of decision points, every dead-end action, and the shortest plan, which is identical to `plan(S, objective)`. For a `forced` objective, that plan is the script.
+
+Classification depends on the start state as well as the specification. The same domain can be `forced` from one state and `free` from another, for example when a second article is approved.
+
+### 9.5 Error classes
 
 All errors derive from `DomainError` (itself a `ValueError`):
 
@@ -465,3 +491,4 @@ Out of scope for v0.1 (see the README's "What this does not validate"): entity c
 | §9.1 | `test_planner_avoids_greedy_dead_end`, `test_legal_but_bad_decision_is_unsatisfiable`, `test_search_limit_is_not_impossibility` |
 | §9.2 | `test_stale_revision_and_failed_transition_have_no_events`, `test_changed_spec_cannot_reuse_old_database` |
 | §9.3 | `test_journal_restart_resumes_and_idempotent_objective` |
+| §9.4 | `AnalysisTests` (one test per classification, plus `test_every_reported_dead_end_is_real`) |

@@ -16,7 +16,15 @@ python -m intent_runtime --db fulfilment.db plan fulfil_orders
 python -m intent_runtime --db fulfilment.db run fulfil_orders
 python -m intent_runtime --db fulfilment.db status
 python -m intent_runtime --db fulfilment.db events
+python -m intent_runtime --db fulfilment.db analyse fulfil_orders
 ```
+
+`analyse` (or `analyze`) tells you whether an objective needs a planner at all. It explores every reachable state and classifies the objective:
+- **forced**: exactly one legal action at each step, so it's really a script;
+- **free**: several orders work and none fails, so a dependency graph would do;
+- **constrained**: some legal actions make the objective unreachable, so it needs planning. The dead ends are listed.
+
+`fulfil_orders` is constrained: reserving the small order from north first is legal but fatal. `publish_approved` is forced (review, then publish). See [SPEC.md §9.4](SPEC.md#94-analysis).
 
 Optionally, `pip install -e .` (in a virtualenv) also installs an `intent` command that is the same as `python -m intent_runtime`. The default `--spec` and `--seed` paths are relative, so run it from the project root or pass them explicitly. Generated `*.db` files are git-ignored.
 

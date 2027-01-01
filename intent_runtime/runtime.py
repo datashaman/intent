@@ -154,6 +154,118 @@ def plan(domain: Domain, start: State, objective: str, max_states: int = 10000) 
     raise NoPlan(f"No legal plan after examining {examined} states")
 
 
+CLASSIFICATIONS = {
+    "achieved": "The objective already holds; nothing to do.",
+    "unsatisfiable": "No sequence of legal actions reaches the objective.",
+    "forced": "Exactly one legal action at every step: this objective is a script.",
+    "free": "Several orders are possible and none of them dead-ends: a dependency graph would do.",
+    "constrained": "Some legal actions make the objective unreachable: this needs planning.",
+}
+
+
+@dataclass(frozen=True)
+class DeadEnd:
+    """A legal action, taken after ``after``, from which the objective can no longer be reached."""
+
+    after: tuple[Action, ...]
+    action: Action
+
+
+@dataclass(frozen=True)
+class Analysis:
+    objective: str
+    classification: str
+    states: int  # reachable states explored (exploration stops at states that meet the objective)
+    live_states: int  # reachable states from which the objective can still be reached
+    decision_points: int  # live states, short of the objective, with more than one legal action
+    dead_ends: tuple[DeadEnd, ...]  # in breadth-first order of the state they are taken from
+    plan: tuple[Action, ...]  # the shortest plan, identical to plan(); the script when forced
+
+    @property
+    def summary(self) -> str:
+        return CLASSIFICATIONS[self.classification]
+
+
+def analyse(domain: Domain, start: State, objective: str, max_states: int = 10000) -> Analysis:
+    """Explore the whole reachable state graph and classify how much the objective needs planning."""
+    require(max_states > 0, "Search limit must be positive")
+    require(objective in domain.objectives, f"Unknown objective: {objective}")
+    validate_state(domain, start)
+    # Breadth-first, in the same order as plan(), so the first goal found gives the same plan.
+    states, goal = [start], []
+    parent: list[tuple[int, Action] | None] = [None]
+    edges: list[list[tuple[Action, int]]] = []
+    index = {canonical(start): 0}
+    for current, state in enumerate(states):  # ``states`` grows while we iterate
+        goal.append(achieved(domain, state, objective))
+        edges.append([])
+        if goal[current]:
+            continue  # execution stops here, so what lies beyond is irrelevant
+        for action in actions(domain, state):
+            try:
+                successor, _ = transition(domain, state, action)
+            except Rejected:
+                continue
+            key = canonical(successor)
+            if key not in index:
+                if len(states) >= max_states:
+                    raise SearchLimit(f"Analysis needs the whole state graph; stopped at {max_states} states")
+                index[key] = len(states)
+                states.append(successor)
+                parent.append((current, action))
+            edges[current].append((action, index[key]))
+
+    # Live states: those with a path to a goal, found by walking edges backwards from the goals.
+    incoming: list[list[int]] = [[] for _ in states]
+    for source, outgoing in enumerate(edges):
+        for _, target in outgoing:
+            incoming[target].append(source)
+    live = list(goal)
+    frontier = deque(i for i, g in enumerate(goal) if g)
+    while frontier:
+        for source in incoming[frontier.popleft()]:
+            if not live[source]:
+                live[source] = True
+                frontier.append(source)
+
+    def path_to(i: int) -> tuple[Action, ...]:
+        steps = []
+        while parent[i] is not None:
+            i, action = parent[i]
+            steps.append(action)
+        return tuple(reversed(steps))
+
+    # Only live states matter: an executor that has already dead-ended has no decisions left.
+    # Every ancestor of a live state is live, so path_to() of a live state stays in the live region.
+    dead_ends, decision_points = [], 0
+    for i, outgoing in enumerate(edges):
+        if not live[i] or goal[i]:
+            continue
+        decision_points += len(outgoing) > 1
+        dead_ends += [DeadEnd(path_to(i), action) for action, target in outgoing if not live[target]]
+
+    first_goal = next((i for i, g in enumerate(goal) if g), None)
+    if goal[0]:
+        classification = "achieved"
+    elif not live[0]:
+        classification = "unsatisfiable"
+    elif dead_ends:
+        classification = "constrained"
+    elif decision_points:
+        classification = "free"
+    else:
+        classification = "forced"
+    return Analysis(
+        objective=objective,
+        classification=classification,
+        states=len(states),
+        live_states=sum(live),
+        decision_points=decision_points,
+        dead_ends=tuple(dead_ends),
+        plan=path_to(first_goal) if first_goal is not None else (),
+    )
+
+
 class Journal:
     """Stores a snapshot and an append-only event per committed transition."""
 

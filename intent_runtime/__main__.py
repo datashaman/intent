@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .language import DomainError, parse
-from .runtime import Journal, achieved, evaluations, plan, run
+from .runtime import Journal, achieved, analyse, evaluations, plan, run
 
 
 def main() -> int:
@@ -20,9 +20,18 @@ def main() -> int:
     for name in ("plan", "run"):
         cmd = sub.add_parser(name)
         cmd.add_argument("objective")
+    analyse_cmd = sub.add_parser(
+        "analyse",
+        aliases=["analyze"],
+        help="classify whether an objective is a script, a free ordering, or needs planning",
+    )
+    analyse_cmd.add_argument("objective")
+    analyse_cmd.add_argument("--show", type=int, default=10, metavar="N", help="dead ends to list (default 10)")
     sub.add_parser("status")
     sub.add_parser("events")
     args = parser.parse_args()
+    if args.command == "analyze":
+        args.command = "analyse"
     try:
         source = args.spec.read_text()
         domain = parse(source)
@@ -46,6 +55,23 @@ def main() -> int:
                     "achieved": achieved(domain, state, args.objective),
                     "executed": [str(a) for a in committed],
                     "evaluations": evaluations(domain, state),
+                }
+            elif args.command == "analyse":
+                analysis = analyse(domain, state, args.objective, args.max_states)
+                output = {
+                    "at_revision": revision,
+                    "objective": args.objective,
+                    "classification": analysis.classification,
+                    "summary": analysis.summary,
+                    "states_explored": analysis.states,
+                    "live_states": analysis.live_states,
+                    "decision_points": analysis.decision_points,
+                    "dead_end_actions": len(analysis.dead_ends),
+                    "dead_ends": [
+                        {"after": [str(a) for a in d.after], "action": str(d.action)}
+                        for d in analysis.dead_ends[: max(args.show, 0)]
+                    ],
+                    "plan": [str(a) for a in analysis.plan],
                 }
             elif args.command == "status":
                 output = {

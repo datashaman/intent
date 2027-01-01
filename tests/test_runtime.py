@@ -9,10 +9,12 @@ from intent_runtime.language import DomainError, Rejected, evaluate, expression,
 from intent_runtime.runtime import (
     Action,
     Conflict,
+    DeadEnd,
     Journal,
     NoPlan,
     SearchLimit,
     achieved,
+    analyse,
     evaluations,
     plan,
     run,
@@ -342,6 +344,71 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(state["Article"]["a1"]["status"], "published")
             self.assertEqual(state["Article"]["a2"]["status"], "draft")
             self.assertEqual(evaluations(domain, state), {"no_unapproved_publications": True})
+
+
+class AnalysisTests(unittest.TestCase):
+    def test_greedy_trap_is_constrained(self):
+        _, domain, seed = load()
+        original = copy.deepcopy(seed)
+        analysis = analyse(domain, seed, "fulfil_orders")
+        self.assertEqual(analysis.classification, "constrained")
+        self.assertEqual(analysis.dead_ends, (DeadEnd((), action("reserve", order="A-small", stock="north")),))
+        self.assertEqual(analysis.plan, plan(domain, seed, "fulfil_orders").actions)
+        self.assertGreater(analysis.decision_points, 0)
+        self.assertEqual(original, seed)
+
+    def test_every_reported_dead_end_is_real(self):
+        # An unrelated order that can be reserved first puts the trap behind a non-empty prefix too.
+        _, domain, seed = load()
+        seed["Stock"]["east"] = {"sku": "GADGET", "capacity": 1, "available": 1}
+        seed["Order"]["A0-gadget"] = {"sku": "GADGET", "quantity": 1, "paid": True, "status": "pending", "stock": None}
+        analysis = analyse(domain, seed, "fulfil_orders")
+        self.assertEqual(analysis.classification, "constrained")
+        self.assertTrue(any(dead.after for dead in analysis.dead_ends))
+        for dead in analysis.dead_ends:
+            with self.subTest(dead=dead):
+                state = seed
+                for step in dead.after:
+                    state, _ = transition(domain, state, step)
+                plan(domain, state, "fulfil_orders")  # still reachable before the dead-end action
+                state, _ = transition(domain, state, dead.action)
+                with self.assertRaises(NoPlan):
+                    plan(domain, state, "fulfil_orders")
+
+    def test_linear_workflow_is_forced(self):
+        _, domain, seed = load("publishing")
+        analysis = analyse(domain, seed, "publish_approved")
+        self.assertEqual(analysis.classification, "forced")
+        self.assertEqual([str(a) for a in analysis.plan], ["review(article=a1)", "publish(article=a1)"])
+        self.assertEqual((analysis.decision_points, analysis.dead_ends), (0, ()))
+        self.assertIn("script", analysis.summary)
+
+    def test_independent_work_is_free(self):
+        _, domain, seed = load("publishing")
+        seed["Article"]["a2"]["approved"] = True
+        analysis = analyse(domain, seed, "publish_approved")
+        self.assertEqual(analysis.classification, "free")
+        self.assertEqual(analysis.dead_ends, ())
+        self.assertGreater(analysis.decision_points, 0)
+        self.assertEqual(len(analysis.plan), 4)
+
+    def test_achieved_and_unsatisfiable(self):
+        _, domain, seed = load()
+        done = seed
+        for step in plan(domain, seed, "fulfil_orders").actions:
+            done, _ = transition(domain, done, step)
+        achieved_analysis = analyse(domain, done, "fulfil_orders")
+        self.assertEqual((achieved_analysis.classification, achieved_analysis.plan), ("achieved", ()))
+        trapped, _ = transition(domain, seed, action("reserve", order="A-small", stock="north"))
+        stuck = analyse(domain, trapped, "fulfil_orders")
+        self.assertEqual((stuck.classification, stuck.live_states, stuck.plan), ("unsatisfiable", 0, ()))
+
+    def test_incomplete_exploration_is_an_error_not_a_verdict(self):
+        _, domain, seed = load()
+        with self.assertRaises(SearchLimit):
+            analyse(domain, seed, "fulfil_orders", max_states=5)
+        with self.assertRaisesRegex(DomainError, "Unknown objective"):
+            analyse(domain, seed, "nope")
 
 
 if __name__ == "__main__":
