@@ -596,7 +596,7 @@ returns = { "order.tracking" = "shipments.0.number" }
 | `found` | Only in a `check`, and required there unless it has `contains_key`. Where in the answer the list of what it found is |
 | `contains_key` | Only in a `check`. `true` if only what contains the step's key counts; default `false`. *New in v0.7* |
 | `empty` | Only in a `check` with `found`. What an empty list means: `"unknown"` (default), or `"not-done"` if the tool always finds new things at once. *New in v0.7; until v0.7.1, the default was `"not-done"`* |
-| `keep_looking` | Only in a `check`. For how many seconds to ask again while the step can't be found; by default, it asks once. *New since v0.7* |
+| `keep_looking` | Only in a `check`. For how many seconds to ask again while the step can't be found; by default, it asks once. *New in v0.8* |
 
 `timeout`, `failure`, `check`, `idempotent`, `read_only` and `retries` are as in §9.4.1. The timeout covers everything from starting the server. `check` is a command, or a table with the settings above; its `server` may be left out if the step has one. A command can also have such a table as its `check`.
 
