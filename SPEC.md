@@ -593,7 +593,9 @@ returns = { "order.tracking" = "shipments.0.number" }
 | `arguments` | For each argument, where its value comes from: `key`, or `alias.field` for a record the action is bound to, including `alias.id`. A null is sent as null. Values can also be combined, see below |
 | `constants` | Arguments with a fixed value |
 | `returns` | For each value the capability returns, where it is in the answer. All of them are required, except in a `check` |
-| `found` | Only in a `check`, and required there. Where in the answer the list of what it found is |
+| `found` | Only in a `check`, and required there unless it has `contains_key`. Where in the answer the list of what it found is |
+| `contains_key` | Only in a `check`. `true` if only what contains the step's key counts; default `false`. *New since v0.6* |
+| `empty` | Only in a `check` with `found`. What an empty list means: `"not-done"` (default), or `"unknown"` if the tool may not find new things at once. *New since v0.6* |
 
 `timeout`, `failure`, `check`, `idempotent`, `read_only` and `retries` are as in §9.4.1. The timeout covers everything from starting the server. `check` is a command, or a table with the settings above; its `server` may be left out if the step has one. A command can also have such a table as its `check`.
 
@@ -604,7 +606,7 @@ returns = { "order.tracking" = "shipments.0.number" }
 
 Everything has to come from the step. A text without names, a number or a boolean is an error, also inside a list or table. Fixed values go in `constants`.
 
-If a `check` sends `key` to a tool, by itself or in a combined value, the step's own `arguments` MUST use `key` too (*new in v0.6.1*). Otherwise the check could never find the step, and would say that it was not done. For a step that is a command, this can't be verified, so make sure that it passes on the key.
+If a `check` sends `key` to a tool, by itself or in a combined value, or has `contains_key`, the step's own `arguments` MUST use `key` too (*new in v0.6.1*). Otherwise the check could never find the step, and would say that it was not done. For a step that is a command, this can't be verified, so make sure that it passes on the key.
 
 The **answer** is the structured content of the result, or else its text if that is JSON. A place in it is a path such as `shipments.0.number`, or `.` for the whole answer.
 
@@ -624,7 +626,9 @@ A `check` on the same server is examined at the same time, and MUST NOT be descr
 | sends an error, or a result with `isError` | as `failure` says |
 | asks for more input, sends something else, stops, or takes too long | unknown |
 
-A **`check`** answers done if `found` is a list with exactly one item, and not done if it is an empty list. Anything else settles nothing.
+A **`check`** with `found` first looks at that list. If it is empty, the answer is what `empty` says. With `contains_key`, items that don't have the key anywhere in them are then removed, and a place such as `shipments.0.number` counts only the items that are left. If there is exactly one item now, the answer is done. Anything else settles nothing.
+
+A `check` with `contains_key` and without `found` answers done if the key is anywhere in the structured content or the text of the answer. Otherwise it settles nothing, since the answer may not show everything. It can't have `empty` or `returns`, and MUST NOT send the key to the tool, which might only repeat it.
 
 After the call the server's input is closed. If it does not stop within 2 seconds, it is stopped like a command, with its children.
 

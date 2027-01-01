@@ -187,11 +187,11 @@ def handler_from(settings: Any, directory: Path) -> Handler:
         hints = {"readOnlyHint": "read-only"} if read_only else {"idempotentHint": "idempotent"} if idempotent else {}
         tool = tool_from(settings, server, hints)
         # Such a check would always find nothing, which means "not done", and the step could be done twice.
-        blind = isinstance(check, LookUp) and check.lookup.tool.sends_key and not tool.sends_key
+        blind = isinstance(check, LookUp) and check.needs_key and not tool.sends_key
         require(
             not blind,
             f'check looks for the key, but {tool.name} is not given it: add an argument with the value "key", '
-            "or remove the check",
+            'put it in a text such as "{order.sku} ({key})", or remove the check',
         )
         beside = check.lookup.tool if isinstance(check, LookUp) and check.lookup.tool.server == server else None
         perform, command = CallTool(tool, directory, timeout, Outcome(failure), beside), (*server, f"tool={tool.name}")
@@ -202,11 +202,20 @@ def handler_from(settings: Any, directory: Path) -> Handler:
 
 
 def lookup_from(check: dict[str, Any], settings: dict[str, Any], directory: Path, timeout: float) -> LookUp:
-    only_known(check, CALL | {"found"})
+    only_known(check, CALL | {"found", "contains_key", "empty"})
     require("server" in check or "server" in settings, "needs a server")
     server = arguments_from(check if "server" in check else settings, "server")
-    tool = tool_from(check, server, {"readOnlyHint": "read-only"}, check=True)
-    return LookUp(CallTool(tool, directory, timeout))
+    tool = tool_from(check, server, {"readOnlyHint": "read-only"})
+    contains_key, empty = check.get("contains_key", False), check.get("empty", "not-done")
+    require(type(contains_key) is bool, "contains_key must be true or false")
+    require(empty in ("unknown", "not-done"), 'empty must be "unknown" or "not-done"')
+    if tool.found is None:
+        require(contains_key, 'needs found, such as "shipments": the list of what it finds. Or contains_key = true')
+        needless = sorted({"empty", "returns"} & set(check))
+        require(not needless, f"{' and '.join(needless)} can only be used with found")
+        # Otherwise an answer such as "nothing found for 1234" would count as having found it.
+        require(not tool.sends_key, "contains_key needs found if the tool is given the key, which it may just repeat")
+    return LookUp(CallTool(tool, directory, timeout), contains_key, Outcome(empty))
 
 
 def only_known(settings: dict[str, Any], known: set[str]) -> None:

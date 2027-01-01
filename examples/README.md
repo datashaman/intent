@@ -209,7 +209,21 @@ returns = { "order.tracking" = "parcels.0.number" }
 
 `key` is different for each step, and the courier keeps it as the reference. That is how `check` finds the right parcel. Intent refuses a handlers file where `check` looks for a key that the step doesn't send.
 
-Many tools take no reference, but do take a text, such as a message or a description. Then put the key in there: `message = "{order.sku} (ref {key})"`. For `check`, this needs a tool that searches inside texts. If it only compares whole values, give it exactly the same text. Otherwise it finds nothing, and Intent would do the step again.
+Many tools take no reference, but do take a text, such as a message or a description. Then put the key in there: `message = "{order.sku} (ref {key})"`. Then `contains_key = true` makes `check` look for the key inside the answer. For a commit, for example:
+
+```toml
+[commit.check]
+tool = "git_log"
+constants = { repo_path = "shop" }
+contains_key = true
+```
+
+If the key is there, the step was done. If not, that proves nothing, because `git_log` only shows the last few commits. So Intent stops and asks a person, instead of doing the step again.
+
+To search for the key with a tool, use `found` and `contains_key` together. Take care with two things, because an empty list means "not done", and Intent would do the step again:
+
+- **The tool has to search inside texts.** If it only compares whole values, give it exactly the same text as the step.
+- **Some searches only find new things after a while.** Then add `empty = "unknown"`, so that an empty list proves nothing either.
 
 If a tool takes neither, there is no safe way to look, and a person has to settle a lost answer.
 

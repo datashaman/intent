@@ -24,8 +24,9 @@ INTRODUCTION = """\
 #   the key can go in a text, such as "{order.sku} (ref {key})". Lists can have values in them: ["order.sku"].
 # - Arguments with a fixed value go in constants instead, such as constants = { service = "express" }.
 # - If the capability returns values, say where they are: returns = { "order.tracking" = "number" }.
-# - A tool that changes nothing can be the check of another step. Then found is the list of what it finds. Or
-#   it can be a step of its own, with read_only = true and no found.
+# - A tool that changes nothing can be the check of another step. Then found is the list of what it finds. If
+#   that can have other things in it, add contains_key = true.
+# - Or it can be a step of its own, with read_only = true and no found.
 #
 # The server runs in the directory of the handlers file. The descriptions come from the server, and Intent
 # does not know whether they are true.
@@ -62,12 +63,14 @@ def table(server: Sequence[str], tool: dict[str, Any]) -> Iterator[str]:
     if read_only:
         yield "# The server says that it changes nothing."
     if check and not answer:
-        yield "# It does not describe its answer. If that is only text, without a list, it can't be a check."
+        yield "# It does not describe its answer. If that is only text, replace found with contains_key = true, and do"
+        yield "# not give the tool the key."
     yield "#[CAPABILITY.check]" if check else "#[CAPABILITY]"
     yield f"#server = [{', '.join(map(quoted, server))}]"
     yield f"#tool = {quoted(tool['name'])}"
     if arguments:  # if none is needed, which ones to give is a choice, so show them all
-        yield "#arguments = { " + ", ".join(f'{key(name)} = ""' for name in needed or arguments) + " }"
+        empty = {name: '[""]' if arguments[name].get("type") == "array" else '""' for name in needed or arguments}
+        yield "#arguments = { " + ", ".join(f"{key(name)} = {value}" for name, value in empty.items()) + " }"
     if check:
         yield f"#found = {quoted(lists[0] if len(lists) == 1 else '')}"
     elif read_only:

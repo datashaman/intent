@@ -12,7 +12,7 @@ from typing import Any
 
 from .effects import NotDone, Step, Unclear
 from .language import Domain, DomainError, require
-from .mcp import NoAnswer, NotCalled, Server, ToolError, returned
+from .mcp import NoAnswer, NotCalled, Server, ToolError, returned, text
 from .processes import with_output
 from .runtime import Outcome, Values
 
@@ -155,8 +155,8 @@ class CallTool:
     failure: Outcome = Outcome.UNKNOWN  # what an error from the tool means
     check: Tool | None = None  # a check on the same server, looked over now and not when it is suddenly needed
 
-    def call(self, step: Step) -> Any:
-        """The tool's answer. Raises NotDone or Unclear."""
+    def call(self, step: Step) -> dict[str, Any]:
+        """The tool's result. Raises NotDone or Unclear."""
         values = {"key": step.key}
         for alias, record in step.records.items():
             values |= {f"{alias}.{name}": value for name, value in record.items()}
@@ -172,7 +172,7 @@ class CallTool:
                     for tool in (self.tool, self.check):
                         if tool and (problem := tool.problem(tools)):
                             raise NotCalled(problem)
-                    return returned(server.call(self.tool.name, arguments))
+                    return server.call(self.tool.name, arguments)
             except NotCalled as exc:
                 raise NotDone(with_output(str(exc), output)) from None
             except ToolError as exc:
@@ -182,8 +182,8 @@ class CallTool:
                 raise Unclear(with_output(str(exc), output)) from None
 
     def __call__(self, step: Step) -> Values | None:
-        answer = self.call(step)
-        return self.tool.values_from(answer) if step.returns else None
+        result = self.call(step)
+        return self.tool.values_from(returned(result)) if step.returns else None
 
 
 @dataclass(frozen=True)
@@ -192,24 +192,42 @@ class LookUp:
     tool finds nothing. Anything else, such as a list that is not where it used to be, does not tell."""
 
     lookup: CallTool
+    contains_key: bool = False  # only count what has the step's key in it
+    empty: Outcome = Outcome.NOT_DONE  # what finding nothing means
+
+    @property
+    def needs_key(self) -> bool:
+        return self.contains_key or self.lookup.tool.sends_key
 
     def __call__(self, step: Step) -> Outcome | Values:
         tool = self.lookup.tool
         try:
-            answer = self.lookup.call(step)
+            result = self.lookup.call(step)
         except NotDone as exc:  # the lookup was not done, which says nothing about the step
             raise Unclear(str(exc)) from None
+        if tool.found is None:
+            # The answer may be incomplete, so a key that is not in it proves nothing.
+            if step.key in text(result) or step.key in json.dumps(result.get("structuredContent")):
+                return Outcome.DONE
+            raise Unclear(f"the key is not in the answer of {tool.name}, which may not show everything")
+        answer = returned(result)
         found = look_up(answer, tool.found)
         if type(found) is not list:
             raise Unclear(f"{tool.name} did not return a list called {tool.found!r}")
+        if not found:
+            if self.empty is Outcome.UNKNOWN:
+                raise Unclear(f"{tool.name} found nothing")
+            return self.empty
+        if self.contains_key:
+            found[:] = [item for item in found if step.key in json.dumps(item)]  # the values come from what is left
+            if not found:
+                raise Unclear(f"{tool.name} only found things without the key")
         if len(found) > 1:
             raise Unclear(f"{tool.name} found {len(found)}, so it is not clear which one is from this step")
-        if not found:
-            return Outcome.NOT_DONE
         return tool.values_from(answer) or Outcome.DONE
 
 
-def tool_from(settings: dict[str, Any], server: tuple[str, ...], hints: dict[str, str], check: bool = False) -> Tool:
+def tool_from(settings: dict[str, Any], server: tuple[str, ...], hints: dict[str, str]) -> Tool:
     """Read the settings of a call. Anything not about the call itself was dealt with before."""
     name = settings.get("tool")
     require(type(name) is str and name, "tool must be the name of a tool")
@@ -231,8 +249,7 @@ def tool_from(settings: dict[str, Any], server: tuple[str, ...], hints: dict[str
     both = sorted(set(arguments) & set(constants))
     require(not both, f"in both arguments and constants: {', '.join(both)}")
     found = settings.get("found")
-    if check:
-        require(type(found) is str and found, 'a check needs found, such as "shipments": the list of what it finds')
+    require(found is None or type(found) is str and found, 'found must be the place of a list, such as "shipments"')
     return Tool(server, name, arguments, constants, returns, found, hints)
 
 

@@ -72,6 +72,8 @@ class DraftTests(unittest.TestCase):
         self.assertIn("#   note (optional, string or null)\n", text)
         self.assertIn("#   speed (one of fast, slow, 3)\n", text)
         self.assertIn("#   any (optional, any type)\n", text)
+        _, drafted = self.one(inputSchema=schema(files={"type": "array"}, note={"type": "string"}))
+        self.assertEqual(drafted["arguments"], {"files": [""], "note": ""})
         # If none has to be given, leaving them out would hide that there is something to choose.
         _, drafted = self.one(inputSchema={"properties": {"a": {}, "b": {}}})
         self.assertEqual(drafted["arguments"], {"a": "", "b": ""})
@@ -164,7 +166,7 @@ class DraftTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             file = Path(directory) / "handlers.toml"
             for old, new, says in (
-                ('found = ""', 'found = "parcels"', "check: a check needs found"),
+                ('found = ""', 'found = "parcels"', "check: found must be the place of a list"),
                 ('reference = ""', 'reference = "key"', "argument reference: has no value yet"),
                 (
                     "[ship.check]",

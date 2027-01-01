@@ -74,6 +74,18 @@ class ToolsTestCase(EffectsTestCase):
                 run_with_handlers(journal, "reserve_orders", handlers)
         return journal, journal.attempts()[-1]
 
+    def changed(self, old, new, settings=None):
+        settings = settings or self.settings
+
+        def changed(name, *args, **options):
+            text = settings(name, *args, **options)
+            if name == "reserve":
+                self.assertIn(old, text)
+                text = text.replace(old, new, 1)
+            return text
+
+        return changed
+
 
 class ToolTests(ToolsTestCase):
     def test_steps_are_done_with_tools(self):
@@ -139,6 +151,46 @@ class ToolTests(ToolsTestCase):
     def test_a_check_that_cannot_be_done_says_nothing_about_the_step(self):
         says = "The check could not tell: could not start ./missing"
         self.reserve(then="refuse", check='server = ["./missing"]', error=Unsettled, says=says)
+
+    def test_a_check_can_look_for_the_key_in_any_answer(self):
+        key, listed = 'arguments = { reference = "key" }\nfound = "parcels"\n', 'found = "parcels"\n'
+        for lookup, then, answer, says in (
+            # In the whole answer: the key proves that it happened, and nothing proves that it didn't.
+            ("", "stop", "log", None),
+            ("", "stop", "similar", None),
+            ("", "refuse", "log", "the key is not in the answer of search, which may not show everything"),
+            ("", "refuse", "similar", "the key is not in the answer of search"),
+            ("", "stop", "others", "the key is not in the answer of search"),
+            # In a list: only what has the key in it counts.
+            (key, "stop", "similar", None),
+            (listed, "stop", "similar", None),
+            (key, "stop", "others", "search only found things without the key"),
+            (key, "refuse", "others", "search only found things without the key"),
+            (key, "stop", "words", "search only found things without the key"),
+            (key, "stop", "copied", "search found 2"),
+            (key, "stop", "renamed", "did not return a list called 'parcels'"),
+            (key, "refuse", "list", NOT_DONE),
+            (key + 'empty = "not-done"\n', "refuse", "list", NOT_DONE),
+            (key + 'empty = "unknown"\n', "refuse", "list", "could not tell: search found nothing"),
+            (key + 'empty = "unknown"\n', "stop", "similar", None),
+        ):
+            settings = self.changed('arguments = { reference = "key" }\nfound = "parcels"', lookup)
+            check = f'contains_key = true\nconstants = {{ answer = "{answer}" }}'
+            with self.subTest(lookup, then=then, answer=answer), mock.patch.object(self, "settings", settings):
+                if says is None:
+                    journal, _ = self.reserve(then=then, check=check)
+                    self.assertEqual({(a.outcome, a.settled_by) for a in journal.attempts()}, {(DONE, "check")})
+                    self.assertEqual(len(self.world()), 2)
+                elif says is NOT_DONE:
+                    _, attempt = self.reserve(then=then, check=check, error=Blocked)
+                    self.assertEqual((attempt.outcome, attempt.settled_by), (NOT_DONE, "check"))
+                else:
+                    _, attempt = self.reserve(then=then, check=check, error=Unsettled, says=says)
+                    self.assertIsNone(attempt.outcome)
+
+    def test_empty_works_without_looking_for_the_key(self):
+        self.reserve(then="refuse", check='empty = "unknown"', error=Unsettled, says="search found nothing")
+        self.reserve(then="stop", check='empty = "unknown"')
 
     def test_a_check_can_be_a_command_and_the_other_way_around(self):
         answer = f"check = [{json.dumps(sys.executable)}, '-c', 'print(\"done\")']"
@@ -230,18 +282,6 @@ class ToolTests(ToolsTestCase):
                 self.reserve("precise", check="", error=Blocked, says=says)
                 self.assertEqual(self.world(), [])
 
-    def changed(self, old, new, settings=None):
-        settings = settings or self.settings
-
-        def changed(name, *args, **options):
-            text = settings(name, *args, **options)
-            if name == "reserve":
-                self.assertIn(old, text)
-                text = text.replace(old, new, 1)
-            return text
-
-        return changed
-
     def test_a_check_cannot_look_for_a_key_that_was_not_sent(self):
         """It would never find anything, and a step that was done would count as not done."""
         file = self.directory / "handlers.toml"
@@ -263,7 +303,10 @@ class ToolTests(ToolsTestCase):
                     self.assertRaisesRegex(DomainError, "reserve: check looks for the key, but book is not given it"),
                 ):
                     load(step, key, other=other)
+            with self.subTest(step), self.assertRaisesRegex(DomainError, "check looks for the key, but book"):
+                load(step, order, other="contains_key = true")  # which looks for the key as well
         load(key, key)
+        load(key, order, other="contains_key = true")
         load('{ reference = "order.id", note = "key" }', key)  # under any name
         for sent in ('"{order.id} ({key})"', '["order.id", "key"]', '[{ note = "{key}" }]'):
             load(f"{{ reference = {sent} }}", key)
@@ -302,7 +345,22 @@ class ToolTests(ToolsTestCase):
             ("constants = {", "constants = 3 # {", "constants must be a table"),
             ("constants", 'returns = { "order.sku" = "sku" }\nconstants', "reserve does not return order.sku"),
             ("constants", 'found = "x"\nconstants', "unknown settings: found"),
-            ('found = "parcels"', "", "check: a check needs found"),
+            ('found = "parcels"', "", "check: needs found"),
+            ('found = "parcels"', "contains_key = false", "check: needs found"),
+            ('found = "parcels"', "found = 3", "check: found must be the place of a list"),
+            (
+                'found = "parcels"',
+                'found = "parcels"\ncontains_key = "yes"',
+                "check: contains_key must be true or false",
+            ),
+            ('found = "parcels"', 'found = "parcels"\nempty = "done"', "check: empty must be"),
+            (
+                'found = "parcels"',
+                "contains_key = true",
+                "check: contains_key needs found if the tool is given the key",
+            ),
+            ('found = "parcels"', 'contains_key = true\nempty = "unknown"', "check: empty can only be used with found"),
+            ('found = "parcels"', "contains_key = true\nreturns = {}", "check: returns can only be used with found"),
             ('found = "parcels"', 'found = "parcels"\ntimeout = 3', "check: unknown settings: timeout"),
             ('{ reference = "key" }', '{ reference = "ky" }', "argument reference: 'ky' is not key"),
             ("[reserve.check]", "read_only = true\n[reserve.check]", "a read-only step needs no check"),
@@ -441,6 +499,22 @@ class ReturnedValueToolTests(ReturnsTestCase, ToolsTestCase):
                 journal, attempt = self.reserve(then=then, check=check)
                 self.assertEqual(attempt.settled_by, "check")
                 self.assertEqual(sorted(self.confirmations(journal)), [1, 2])
+
+    def test_values_come_from_the_item_with_the_key(self):
+        """And not from the first one in the list, which is the parcel of somebody else."""
+        check = (
+            'contains_key = true\nconstants = { answer = "similar" }\n'
+            'returns = { "order.confirmation" = "parcels.0.number" }'
+        )
+        journal, _ = self.reserve(then="stop", check=check)
+        self.assertEqual(sorted(self.confirmations(journal)), [1, 2])
+
+    def test_a_text_proves_the_step_but_has_no_value(self):
+        settings = self.changed('arguments = { reference = "key" }\nfound = "parcels"', "contains_key = true")
+        with mock.patch.object(self, "settings", settings):
+            check = 'constants = { answer = "log" }'
+            _, attempt = self.reserve(then="stop", check=check, error=Unsettled, says="was done, but a value")
+        self.assertTrue(attempt.lacks_value)
 
     def test_every_value_needs_a_place(self):
         with self.assertRaisesRegex(DomainError, "returns has to say where to find order.confirmation"):

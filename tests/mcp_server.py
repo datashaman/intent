@@ -63,14 +63,20 @@ def book(reference, what, then="answer", **names):
     return result(content=[], structuredContent={"parcel": parcel})
 
 
-def search(reference, answer="list"):
+def search(reference=None, answer="list"):
     lines = [json.loads(line) for line in Path("ledger").read_text().splitlines()] if Path("ledger").exists() else []
     parcels = [{"number": i} for i, (key, _) in enumerate(lines, 1) if key == reference]
+    everything = [{"number": i, "note": f"{what} (ref {key})"} for i, (key, what) in enumerate(lines, 1)]
+    others = [{"number": 98, "note": "ref 1234"}, {"number": 99}]
+    if answer == "log":
+        return result(content=[{"type": "text", "text": "\n".join(f"#{p['number']} {p['note']}" for p in everything)}])
     if answer == "text":
         return result(content=[{"type": "text", "text": json.dumps({"parcels": parcels})}])
     if answer == "refuse":
         return result(content=[{"type": "text", "text": "log in first"}], isError=True)
     changed = {"renamed": {"items": parcels}, "null": {"parcels": None}, "twice": {"parcels": parcels * 2}}
+    changed |= {"similar": {"parcels": others + everything}, "others": {"parcels": others}, "words": {"parcels": ["x"]}}
+    changed |= {"copied": {"parcels": everything * 2}}
     return result(content=[], structuredContent=changed.get(answer, {"parcels": parcels}))
 
 

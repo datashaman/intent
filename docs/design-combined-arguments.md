@@ -1,6 +1,6 @@
 # Design: combining values in MCP arguments
 
-**Status:** accepted, including the recommendations in [§7](#7-decisions). [§8](#8-building-and-testing-it) lists the stages. The first two are built, and [SPEC §9.4.2](../SPEC.md#942-mcp-tools) describes them exactly.
+**Status:** accepted, including the recommendations in [§7](#7-decisions). [§8](#8-building-and-testing-it) lists the stages. All of them are built, and [SPEC §9.4.2](../SPEC.md#942-mcp-tools) describes the result exactly.
 
 This builds on [MCP tools as handlers](design-mcp-tools.md).
 
