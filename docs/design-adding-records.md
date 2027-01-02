@@ -136,7 +136,7 @@ It considers reserving the old orders again, and cancelling them for that. But a
 
 I compared it with the full search on about 85,000 small random cases. Each time it agreed on whether there is a plan, and on how long the shortest one is. This is useful without inputs too, so I'd build it first.
 
-Other specs can still get slow as they grow, and `analyse` doesn't use any shortcut. In the end, old records have to be removed, but that needs its own design: rules such as "capacity = available + ordered" count the old orders too.
+Other specs can still get slow as they grow, and `analyse` doesn't use any shortcut. In the end, old records have to be removed, but that needs [its own design](design-removing-records.md): rules such as "capacity = available + ordered" count the old orders too.
 
 ## 8. What can still go wrong
 

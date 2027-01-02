@@ -86,6 +86,7 @@ These options go before the command:
 | [docs/design-mcp-web.md](docs/design-mcp-web.md) | Why MCP servers on the web need more care than ones on your computer |
 | [docs/design-intent-as-mcp-server.md](docs/design-intent-as-mcp-server.md) | Why an assistant can use Intent the way it does, and how a trial with Claude went |
 | [docs/design-adding-records.md](docs/design-adding-records.md) | How new records come in while Intent is in use |
+| [docs/design-removing-records.md](docs/design-removing-records.md) | How old records will be removed again (not built yet) |
 
 ## Limits
 
