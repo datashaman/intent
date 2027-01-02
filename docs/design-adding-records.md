@@ -1,6 +1,6 @@
 # Design: adding records to a running database
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. The first one is built; [SPEC §9.1.3](../SPEC.md#913-independent-actions) describes it exactly.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. The first two are built; SPEC [§9.1.3](../SPEC.md#913-independent-actions), [§3.8](../SPEC.md#38-input) and [§9.2.1](../SPEC.md#921-inputs) describe them exactly. Until the third is, an input is refused while a real step is going on.
 
 This would solve the biggest limit of [Intent as an MCP server](design-intent-as-mcp-server.md): "ship this new order" is impossible, because every order comes from the seed file.
 

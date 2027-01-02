@@ -19,11 +19,14 @@ from typing import Any
 
 from .independence import Independence
 from .language import (
+    Capability,
     Checker,
     Domain,
     DomainError,
     Field,
+    Input,
     Rejected,
+    Scope,
     State,
     boolean,
     describe,
@@ -141,9 +144,17 @@ def transition(
     for alias, entity in cap.parameters.items():
         require(bindings[alias] in state[entity], f"Unknown {entity} ID: {bindings[alias]}")
         scope[alias] = (entity, bindings[alias])
+    updates = updates_by(domain, state, cap, scope, str(action), returned)
+    return updated(domain, state, updates), updates
+
+
+def updates_by(
+    domain: Domain, state: State, cap: Capability, scope: Scope, label: str, returned: Values | None = None
+) -> list[dict[str, Any]]:
+    """Check the preconditions, and work out what the effects would change."""
     for i, predicate in enumerate(cap.requires, 1):
         if not boolean(evaluate(predicate, domain, state, scope)):
-            raise Rejected(f"{action}: precondition {i} failed")
+            raise Rejected(f"{label}: precondition {i} failed")
     updates = []
     targets = set()
     for effect in cap.effects:
@@ -151,9 +162,9 @@ def transition(
         entity, entity_id = scope[alias]
         target = (entity, entity_id, name)
         if target in targets:
-            raise Rejected(f"{action}: aliased effects write the same field")
+            raise Rejected(f"{label}: aliased effects write the same field")
         targets.add(target)
-        before = state[entity][entity_id][name]
+        before = state[entity][entity_id].get(name)  # None: a new record does not have it yet
         if effect.returned and returned is not None:
             after = returned[effect.target]
         else:
@@ -163,11 +174,75 @@ def transition(
         elif effect.operator == "-=":
             after = integer(before) - integer(after)
         updates.append({"entity": entity, "id": entity_id, "field": name, "before": before, "after": after})
+    return updates
+
+
+def updated(domain: Domain, state: State, updates: list[dict[str, Any]]) -> State:
+    """A copy of the state with the updates applied. It must be valid."""
     result = copy.deepcopy(state)
     for update in updates:
-        result[update["entity"]][update["id"]][update["field"]] = update["after"]
+        result[update["entity"]].setdefault(update["id"], {})[update["field"]] = update["after"]
     validate_state(domain, result)
-    return result, updates
+    return result
+
+
+class WithNew(dict):
+    """Records, and a new one that can be read but is not among them yet: rules about "every order" or "any
+    order" in an input are about the others."""
+
+    def __init__(self, records: Mapping[str, Any], new_id: str, new: dict[str, Any]):
+        super().__init__(records)
+        self.new_id, self.new = new_id, new
+
+    def __missing__(self, key: str) -> dict[str, Any]:
+        if key != self.new_id:
+            raise KeyError(key)
+        return self.new
+
+
+def given_fields(domain: Domain, source: Input) -> dict[str, Field]:
+    """What whoever reports this input has to give, such as ``order.quantity``, and its type."""
+    fields = domain.entities[source.parameters[source.new]]
+    return {f"{source.new}.{name}": spec for name, spec in fields.items() if f"{source.new}.{name}" not in source.sets}
+
+
+def given_values(domain: Domain, source: Input, bindings: Mapping[str, str], given: Values) -> Values:
+    """Everything that has to be given, with null for what is left out and may be empty."""
+    fields = given_fields(domain, source)
+    for name in given:
+        require(name not in source.sets, f"{name} cannot be given, because {source.name} itself sets it")
+        require(name in fields, f"{source.name} has no value {name}")
+    for alias in bindings:
+        require(alias in source.parameters, f"{source.name} has no parameter {alias}")
+    missing = [
+        f"{alias} (the ID of the {entity})" for alias, entity in source.parameters.items() if not bindings.get(alias)
+    ]
+    missing += [f"{n} ({describe(t)})" for n, t in fields.items() if given.get(n) is None and not t.nullable]
+    require(not missing, f"{source.name} also needs: {', '.join(missing)}")
+    for name, spec in fields.items():
+        value = given.get(name)
+        require(value is None or has_type(spec, value), f"{name} must be {describe(spec)}, not {value!r}")
+    return {name: given.get(name) for name in fields}
+
+
+def arrival(
+    domain: Domain, state: State, source: Input, bindings: Mapping[str, str], values: Values
+) -> tuple[State, list[dict[str, Any]]]:
+    """Apply an input, like transition does for an action. ``values`` come from given_values."""
+    entity, new_id = source.parameters[source.new], bindings[source.new]
+    require(new_id not in state[entity], f"{entity} {new_id} already exists")
+    for alias, other in source.parameters.items():
+        require(alias == source.new or bindings[alias] in state[other], f"Unknown {other} ID: {bindings[alias]}")
+    record = {name.split(".")[1]: value for name, value in values.items()}
+    view = {**state, entity: WithNew(state[entity], new_id, record)}
+    scope = {alias: (other, bindings[alias]) for alias, other in source.parameters.items()}
+    label = f"{source.name}({', '.join(f'{alias}={bindings[alias]}' for alias in source.parameters)})"
+    updates = [
+        {"entity": entity, "id": new_id, "field": name, "before": None, "after": value}
+        for name, value in record.items()
+    ]
+    updates += updates_by(domain, view, source, scope, label)
+    return updated(domain, state, updates), updates
 
 
 def returned_fields(domain: Domain, action: Action) -> dict[str, Field]:
@@ -571,7 +646,7 @@ ATTEMPTS_SCHEMA = (
 
 
 class Journal:
-    """Stores a snapshot and an append-only event per committed transition."""
+    """Stores a snapshot and an append-only event per committed transition or input."""
 
     def __init__(self, filename: str | Path, specification: str, domain: Domain, seed: State):
         self.connection = sqlite3.connect(filename, isolation_level=None)
@@ -634,21 +709,57 @@ class Journal:
             transition(self.domain, state, action)  # if it is illegal as well, say that first
             self.require_no_returns([action])
         new_state, changes = transition(self.domain, state, action, returned or {})  # so never with a stand-in
-        revision = expected_revision + 1
+        event = self.domain.capabilities[action.capability].event
+        return self._write(expected_revision + 1, new_state, event, action.capability, dict(action.bindings), changes)
+
+    def _write(self, revision: int, state: State, event: str, name: str, bindings: dict, changes: list) -> int:
         self.connection.execute(
-            "UPDATE runtime_state SET revision=?, state=? WHERE singleton=1", (revision, canonical(new_state))
+            "UPDATE runtime_state SET revision=?, state=? WHERE singleton=1", (revision, canonical(state))
         )
         self.connection.execute(
             "INSERT INTO events(revision,name,capability,bindings,changes) VALUES (?,?,?,?,?)",
-            (
-                revision,
-                self.domain.capabilities[action.capability].event,
-                action.capability,
-                json.dumps(dict(action.bindings)),
-                json.dumps(changes),
-            ),
+            (revision, event, name, json.dumps(bindings), json.dumps(changes)),
         )
         return revision
+
+    def take_in(self, name: str, bindings: Mapping[str, str], given: Values) -> tuple[dict[str, Any], bool]:
+        """Record an input. Returns its event, and whether it is new: if the same thing was reported before,
+        nothing changes and the event is the earlier one."""
+        source = self.domain.inputs.get(name)
+        require(source is not None, f"Unknown input: {name}")
+        values = given_values(self.domain, source, bindings, given)
+        self.keep_through_power_cuts()  # whoever reported it will not do so again
+        with self._transaction():
+            revision, state = self.snapshot()
+            earlier = self._reported(source, bindings, values)
+            if earlier is not None:
+                return earlier, False
+            new_state, changes = arrival(self.domain, state, source, bindings, values)
+            attempt = self.open_attempt()
+            if attempt is not None:
+                raise DomainError(
+                    f"Attempt {attempt.id}, {attempt.action}, is in progress, or its outcome is not known yet. Nothing "
+                    f"is recorded; report {name} again once that is settled"
+                )
+            self._write(revision + 1, new_state, source.event, name, dict(bindings), changes)
+        return self.events(revision + 1)[0], True
+
+    def _reported(self, source: Input, bindings: Mapping[str, str], values: Values) -> dict[str, Any] | None:
+        """The event of this input with the same new record, if there is one. It must have had the same values.
+        That is not what the record holds now, which may have changed since."""
+        entity, new_id = source.parameters[source.new], bindings[source.new]
+        for event in self.events():
+            if event["capability"] == source.name and event["bindings"][source.new] == new_id:
+                before = event["bindings"] | {
+                    f"{source.new}.{change['field']}": change["after"]
+                    for change in event["changes"]
+                    if (change["entity"], change["id"]) == (entity, new_id)
+                }
+                now = {**bindings, **values}
+                different = [f"{k} was {before[k]!r} and is now {v!r}" for k, v in now.items() if before[k] != v]
+                require(not different, f"{entity} {new_id} was reported before, but {', '.join(different)}")
+                return event
+        return None
 
     def commit(self, action: Action, expected_revision: int, record_only: bool = False) -> int:
         """Record an action without doing anything real. Once a database has had real steps, that would mark
@@ -672,10 +783,13 @@ class Journal:
         query = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'"
         return self.connection.execute(query).fetchone() is not None
 
+    def keep_through_power_cuts(self) -> None:
+        """SQLite's default can lose the last commit."""
+        self.connection.execute("PRAGMA synchronous=EXTRA")
+
     def allow_real_steps(self) -> None:
         """Prepare the database for real steps. This is permanent; see commit."""
-        # An attempt must survive a power cut once its step starts. SQLite's default can lose the last commit.
-        self.connection.execute("PRAGMA synchronous=EXTRA")
+        self.keep_through_power_cuts()  # an attempt must survive once its step starts
         with self._transaction():
             for statement in ATTEMPTS_SCHEMA:
                 self.connection.execute(statement)
@@ -753,9 +867,11 @@ class Journal:
             for attempt_id, key, revision, capability, bindings, outcome, command, *rest in rows
         ]
 
-    def events(self) -> list[dict[str, Any]]:
+    def events(self, since: int = 0) -> list[dict[str, Any]]:
         rows = self.connection.execute(
-            "SELECT revision,name,capability,bindings,changes,committed_at FROM events ORDER BY revision"
+            "SELECT revision,name,capability,bindings,changes,committed_at FROM events WHERE revision >= ? "
+            "ORDER BY revision",
+            (since,),
         )
         return [
             {

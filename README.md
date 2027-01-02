@@ -55,6 +55,7 @@ Without installing anything, `python3 -m intent_runtime` does the same as `inten
 | `intent plan OBJECTIVE` | Show the steps without doing them |
 | `intent run OBJECTIVE` | Record each step as done. With `--handlers FILE`, really do it ([example](examples/README.md#doing-real-work)) |
 | `intent analyse OBJECTIVE` | Say whether the objective needs planning at all, or is really a script |
+| `intent input NAME ...` | Report something from outside, such as a new order, if the spec has an [`input`](SPEC.md#38-input) for it |
 | `intent status` | Show the current state, and which objectives hold |
 | `intent events` | List every recorded change, with values before and after |
 | `intent attempts` | List real steps and what became of them |
@@ -82,7 +83,7 @@ These options go before the command:
 | [docs/design-combined-arguments.md](docs/design-combined-arguments.md) | Why MCP tools without a reference number can still be checked |
 | [docs/design-mcp-web.md](docs/design-mcp-web.md) | Why MCP servers on the web need more care than ones on your computer |
 | [docs/design-intent-as-mcp-server.md](docs/design-intent-as-mcp-server.md) | How an assistant could use Intent (not built yet) |
-| [docs/design-adding-records.md](docs/design-adding-records.md) | How new records could come in while Intent is in use (not built yet) |
+| [docs/design-adding-records.md](docs/design-adding-records.md) | How new records come in while Intent is in use (partly built) |
 
 ## Limits
 
@@ -90,7 +91,7 @@ This is a research prototype for small problems, not a production workflow engin
 
 - **Search is exhaustive.** It doesn't scale to large problems as written.
 - **All steps cost the same.** It finds the fewest steps, not the cheapest or fastest.
-- **Records can't be created or deleted**, only changed.
+- **Records can't be deleted.** New ones can only be reported from outside, not created by a step.
 - **There is no** authorization, scheduling, parallel work or approval by people.
 - **Rules can't depend on a value that a real step returns**, such as a price. They can only ask whether it is there.
 - **Nothing is undone automatically.**

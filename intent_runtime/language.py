@@ -86,6 +86,19 @@ class Capability:
 
 
 @dataclass
+class Input(Capability):
+    """Something that happens outside and is reported, so the planner never chooses it. It adds one record, and
+    may change others. Whoever reports it gives the fields of the new record that the input does not set."""
+
+    new: str = ""  # the parameter that is the new record
+
+    @property
+    def sets(self) -> set[str]:
+        """Fields of the new record that are not given, such as ``order.status``."""
+        return {effect.target for effect in self.effects if effect.target.startswith(f"{self.new}.")}
+
+
+@dataclass
 class Domain:
     name: str
     entities: dict[str, dict[str, Field]] = field(default_factory=dict)
@@ -93,6 +106,7 @@ class Domain:
     invariants: dict[str, ast.expr] = field(default_factory=dict)
     objectives: dict[str, ast.expr] = field(default_factory=dict)
     evaluations: dict[str, ast.expr] = field(default_factory=dict)
+    inputs: dict[str, Input] = field(default_factory=dict)
 
     @property
     def constants(self) -> set[str]:
@@ -302,41 +316,53 @@ def declare(domain: Domain, checker: Checker, checks: list, head: str, number: i
         table[name] = predicate
         checks.append((number, lambda: checker.predicate(predicate)))
         return
-    match = re.fullmatch(rf"capability\s+({NAME})\s*\((.*)\)\s*:", head)
+    match = re.fullmatch(rf"(capability|input)\s+({NAME})\s*\((.*)\)\s*:", head)
     require(match is not None, f"Unknown declaration: {head}")
-    name, params = match.groups()
-    require(name not in domain.capabilities, f"Duplicate capability {name}")
-    require(params.strip(), f"Capability {name} needs at least one parameter")
-    bindings = {}
+    kind, name, params = match.groups()
+    # They share their names, because the journal records both the same way.
+    require(name not in domain.capabilities and name not in domain.inputs, f"Duplicate {kind} {name}")
+    require(params.strip(), f"{kind.capitalize()} {name} needs at least one parameter")
+    bindings, new = {}, []
     for param in params.split(","):
-        found = re.fullmatch(rf"\s*({NAME})\s*:\s*({NAME})\s*", param)
+        found = re.fullmatch(rf"\s*(new\s+)?({NAME})\s*:\s*({NAME})\s*", param)
         require(found is not None, f"Invalid parameter: {param.strip()}")
-        alias, entity = found.groups()
+        is_new, alias, entity = found.groups()
         check_name(alias, "Parameter")
         require(alias not in bindings, f"Duplicate parameter {alias}")
         bindings[alias] = entity
-    cap = Capability(name, bindings)
+        if is_new:
+            new.append(alias)
+    if kind == "input":
+        require(len(new) == 1, f"Input {name} must add exactly one new record, such as: new order: Order")
+        cap = Input(name, bindings, new=new[0])
+    else:
+        require(not new, f"Capability {name} cannot add a record; only an input can")
+        cap = Capability(name, bindings)
     for _, line, line_number in body:
         with at_line(line_number):
             if found := re.fullmatch(r"requires\s+(.+)", line):
                 cap.requires.append(expression(found.group(1), line_number))
             elif found := re.fullmatch(rf"emits\s+({NAME})", line):
-                require(not cap.event, "Capability already emits an event")
+                require(not cap.event, f"{kind.capitalize()} already emits an event")
                 cap.event = found.group(1)
             elif found := re.fullmatch(rf"set\s+({NAME})\s*\.\s*({NAME})\s*(\+=|-=|=)\s*(.+)", line):
                 alias, target, operator, rhs = found.groups()
                 effect = Effect(f"{alias}.{target}", operator, expression(rhs, line_number), line_number)
                 require(all(e.target != effect.target for e in cap.effects), f"Duplicate effect target {effect.target}")
                 cap.effects.append(effect)
-            elif found := re.fullmatch(rf"returns\s+({NAME})\s*\.\s*({NAME})", line):
+            elif kind == "capability" and (found := re.fullmatch(rf"returns\s+({NAME})\s*\.\s*({NAME})", line)):
                 target = ".".join(found.groups())
                 require(all(e.target != target for e in cap.effects), f"Duplicate effect target {target}")
                 # The field's type may not be declared yet, so the stand-in is filled in by resolve_returns.
                 cap.effects.append(Effect(target, "=", ast.Constant(None), line_number, returned=True))
             else:
-                raise DomainError(f"Invalid capability clause: {line}")
+                raise DomainError(f"Invalid {kind} clause: {line}")
+    require(cap.event, f"{kind.capitalize()} {name} needs an emits clause")
+    if kind == "input":
+        domain.inputs[name] = cap
+        checks.append((number, lambda: checker.input(cap)))
+        return
     require(cap.effects, f"Capability {name} needs at least one set or returns clause")
-    require(cap.event, f"Capability {name} needs an emits clause")
     domain.capabilities[name] = cap
     checks.append((number, lambda: resolve_returns(domain, cap)))
     checks.append((number, lambda: checker.capability(cap)))
@@ -511,6 +537,27 @@ class Checker:
                         + (f" (guard it with requires {effect.target} != null)" if target.kind == "int" else ""),
                     )
                     self.integer(effect.expression, value)
+
+    def input(self, cap: Input) -> None:
+        self.capability(cap)
+        for effect in cap.effects:
+            with at_line(effect.line):
+                require(
+                    effect.operator == "=" or effect.target not in cap.sets,
+                    f"{effect.target} has no value yet, so it can only be set with =",
+                )
+        for node in [*cap.requires, *(effect.expression for effect in cap.effects)]:
+            for item in ast.walk(node):
+                if isinstance(item, ast.Attribute) and ast.unparse(item) in cap.sets:
+                    with at_line(node.intent_line):
+                        raise DomainError(f"{ast.unparse(item)} has no value yet, because {cap.name} itself sets it")
+        entity = cap.parameters[cap.new]
+        for name in self.domain.entities[entity]:
+            target = f"{cap.new}.{name}"
+            require(
+                (entity, name) not in self.returned or target in cap.sets,
+                f"{target} is returned by a real step, so nobody may give it. Add: set {target} = null",
+            )
 
     def boolean(self, node: ast.expr, scope: dict[str, str], known: Known) -> None:
         t = self.type(node, scope, known)

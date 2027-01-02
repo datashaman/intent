@@ -12,7 +12,7 @@ from . import __version__
 from .commands import DEFAULT_TIMEOUT, load_handlers
 from .drafts import draft
 from .effects import Unsettled, resolve, run_with_handlers
-from .language import DomainError, describe, parse, require
+from .language import DomainError, Field, describe, parse, require
 from .mcp import NotCalled
 from .runtime import (
     SOLVERS,
@@ -21,6 +21,7 @@ from .runtime import (
     achieved,
     analyse,
     evaluations,
+    given_fields,
     plan,
     returned_fields,
     run,
@@ -36,21 +37,46 @@ def seed_for(spec: Path) -> Path:
     return spec.with_name(spec.name.removesuffix(".intent") + ".seed.json")
 
 
+def named(arguments: list[str], such_as: str) -> dict[str, str]:
+    """Read arguments of the form NAME=TEXT."""
+    found: dict[str, str] = {}
+    for argument in arguments:
+        name, separator, text = argument.partition("=")
+        require(bool(separator), f"{such_as}, not {argument}")
+        require(name not in found, f"{name} is given twice")
+        found[name] = text
+    return found
+
+
+def typed(texts: dict[str, str], fields: dict[str, Field], prefix: str = "") -> dict[str, Any]:
+    """Convert texts to the types of their fields. Unknown names are left for the runtime to report."""
+    values: dict[str, Any] = {}
+    for name, text in texts.items():
+        kind = fields[name].kind if name in fields else "str"
+        try:
+            values[name] = {"int": int, "bool": {"true": True, "false": False}.__getitem__}.get(kind, str)(text)
+        except (ValueError, KeyError):
+            raise DomainError(f"{prefix}{name} must be {describe(fields[name])}, not {text}") from None
+    return values
+
+
 def values_from(journal: Journal, arguments: list[str]) -> dict[str, Any]:
     """Read --value arguments, using the types of the fields that the open attempt returns."""
     attempt = journal.open_attempt()
     fields = returned_fields(journal.domain, attempt.action) if attempt else {}
-    values: dict[str, Any] = {}
-    for argument in arguments:
-        name, separator, text = argument.partition("=")
-        require(bool(separator), f"--value must look like order.tracking=1Z999, not {argument}")
-        require(name not in values, f"--value {name} is given twice")
-        kind = fields[name].kind if name in fields else "str"  # resolve reports unknown names
-        try:
-            values[name] = {"int": int, "bool": {"true": True, "false": False}.__getitem__}.get(kind, str)(text)
-        except (ValueError, KeyError):
-            raise DomainError(f"--value {name} must be {describe(fields[name])}, not {text}") from None
-    return values
+    return typed(named(arguments, "--value must look like order.tracking=1Z999"), fields, "--value ")
+
+
+def take_in(journal: Journal, name: str, arguments: list[str]) -> dict[str, Any]:
+    """Record an input. ``order=D-new`` says which record, and ``order.quantity=4`` gives a field of the new one."""
+    source = journal.domain.inputs.get(name)
+    known = ", ".join(journal.domain.inputs) or "none"
+    require(source is not None, f"Unknown input: {name}. The spec has: {known}")
+    texts = named(arguments, "Expected something like order=D-new or order.quantity=4")
+    bindings = {k: text for k, text in texts.items() if "." not in k}
+    values = {k: text for k, text in texts.items() if "." in k}
+    event, is_new = journal.take_in(name, bindings, typed(values, given_fields(journal.domain, source)))
+    return event | {"reported_before": not is_new}
 
 
 def check(specs: list[Path], seed: Path | None) -> int:
@@ -74,6 +100,7 @@ def check(specs: list[Path], seed: Path | None) -> int:
                     "seed": str(seed_path) if seed_path else None,
                     "entities": list(domain.entities),
                     "capabilities": list(domain.capabilities),
+                    "inputs": list(domain.inputs),
                     "invariants": list(domain.invariants),
                     "objectives": list(domain.objectives),
                     "evaluations": list(domain.evaluations),
@@ -138,6 +165,11 @@ def main() -> int:
     )
     analyse_cmd.add_argument("objective")
     analyse_cmd.add_argument("--show", type=int, default=10, metavar="N", help="dead ends to list (default 10)")
+    input_cmd = sub.add_parser("input", help="report something from outside, such as a new order")
+    input_cmd.add_argument("name", metavar="INPUT", help="an input in the spec")
+    input_cmd.add_argument(
+        "given", nargs="*", metavar="NAME=VALUE", help="which records, and what the new one holds: order=D order.sku=X"
+    )
     sub.add_parser("status")
     sub.add_parser("events")
     sub.add_parser("attempts", help="list real steps, including one whose outcome is not known yet")
@@ -226,6 +258,8 @@ def main() -> int:
                     "objectives": {name: achieved(domain, state, name) for name in domain.objectives},
                     "evaluations": evaluations(domain, state),
                 }
+            elif args.command == "input":
+                output = take_in(journal, args.name, args.given)
             elif args.command == "attempts":
                 output = [asdict(attempt) | {"action": str(attempt.action)} for attempt in journal.attempts()]
             elif args.command == "resolve":

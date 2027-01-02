@@ -26,6 +26,7 @@ An Intent **specification** is a single UTF-8 text file (conventionally `*.inten
 
 - **entities** — record types with typed fields;
 - **capabilities** — parameterised state transitions with preconditions, effects and an event;
+- **inputs** — things that happen outside and are reported, such as a new order;
 - **invariants** — predicates that every reachable state must satisfy;
 - **objectives** — predicates describing desired states;
 - **evaluations** — predicates reported about a state but never enforced.
@@ -58,7 +59,7 @@ The following have fixed meaning and MUST NOT be used as enum values: `true`, `f
 
 Expressions are tokenized as Python, so a Python keyword (`and`, `not`, `in`, `if`, `class`, `True`, `None`, …) could never be referenced in one. Python keywords therefore MUST NOT be used as entity names, field names, parameter names or enum values.
 
-Declaration keywords (`domain`, `entity`, `capability`, `invariant`, `objective`, `evaluation`) and clause keywords (`requires`, `set`, `returns`, `emits`, `ensure`) are recognised by position only.
+Declaration keywords (`domain`, `entity`, `capability`, `input`, `invariant`, `objective`, `evaluation`) and clause keywords (`requires`, `set`, `returns`, `emits`, `ensure`) are recognised by position only.
 
 ## 3. Declarations
 
@@ -69,7 +70,7 @@ Declaration keywords (`domain`, `entity`, `capability`, `invariant`, `objective`
 ```text
 specification := domain_decl declaration*
 domain_decl   := "domain" WS NAME                        (first significant line, indent 0)
-declaration   := entity | capability | invariant | objective | evaluation
+declaration   := entity | capability | input | invariant | objective | evaluation
 
 entity        := "entity" WS NAME WS? ":" NEWLINE  field+
 field         := NAME WS? ":" WS? type                   (one per body line)
@@ -84,6 +85,9 @@ clause        := "requires" WS expression
                | "set" WS NAME WS? "." WS? NAME WS? ("=" | "+=" | "-=") WS? expression
                | "returns" WS NAME WS? "." WS? NAME
                | "emits" WS NAME
+
+input         := "input" WS NAME WS? "(" input_param (WS? "," input_param)* ")" WS? ":" NEWLINE  clause+
+input_param   := WS? ["new" WS] NAME WS? ":" WS? NAME WS?   (exactly one with "new")
 
 invariant     := "invariant" WS NAME WS? ":" NEWLINE  predicate_block
 objective     := "objective" WS NAME WS? ":" NEWLINE  "ensure" WS predicate_block
@@ -142,7 +146,7 @@ capability reserve(order: Order, stock: Stock):
 - **`returns alias.field`** is an effect whose value comes from a real step ([§3.7](#37-returned-values)).
 - **`emits`** (exactly one) names the event recorded when the transition is committed.
 - Clauses MAY appear in any order; `requires` clauses are evaluated in source order ([§8](#8-transitions)).
-- Capability names MUST be unique.
+- Capability names MUST be unique, also among the names of inputs.
 
 ### 3.5 `invariant`, `objective`, `evaluation`
 
@@ -185,6 +189,28 @@ capability ship(order: Order):
 For planning and analysis, a returned field is set to an arbitrary non-null **stand-in** of the right type. No expression can tell the stand-in from the real value, so the real value cannot break an invariant, make a precondition false, or change whether a plan exists or how long it is.
 
 A stand-in is never recorded. An action that returns a value cannot be committed without a real step; `run` checks this before it commits anything from a plan.
+
+### 3.8 `input`
+
+*New since v0.9.* An input is something that happens outside and is reported ([§9.2.1](#921-inputs)). The planner and the analysis never use it.
+
+```text
+input receive(new order: Order):
+    requires order.quantity <= 50
+    set order.paid = false
+    set order.status = pending
+    emits OrderReceived
+```
+
+It is written like a capability ([§3.4](#34-capability)), with these differences:
+
+- Exactly one parameter MUST be marked `new`. It is a record that the input adds. The others are existing records.
+- The input MAY set fields of the new record, only with `=`. Every other field of it is a **given field**: whoever reports the input gives its value. All `set` clauses are optional.
+- Expressions in the input can read `id` and the given fields of the new record. They MUST NOT read the fields that the input itself sets.
+- Quantifiers and `sum_where` in the input do not visit the new record. Invariants do, as they are checked afterwards.
+- `returns` is not allowed. A returned field ([§3.7](#37-returned-values)) of the new record MUST be set to `null`, so that nobody can give it.
+
+`input` and `new` are not reserved; a parameter can still be called `new`.
 
 ## 4. Expressions
 
@@ -350,7 +376,7 @@ A state is **valid** when it has the shape in [§6.1](#61-shape), every field va
 | Reference integrity (`ref` points to an existing record) | `Rejected` |
 | Invariants | `Rejected` ("Invariant violated: *name*") |
 
-The seed MUST be valid. Reference integrity and invariants depend on the data, so a transition that breaks them is illegal.
+The seed MUST be valid. Records are only added by inputs ([§3.8](#38-input)), and never removed. Reference integrity and invariants depend on the data, so a transition that breaks them is illegal.
 
 ## 7. Evaluation semantics
 
@@ -479,13 +505,27 @@ One such set is computed for each false part of the objective, in order, and the
 Live state is stored in SQLite:
 
 - `runtime_state`: a single row holding the specification hash, an integer **revision**, and the canonical state.
-- `events`: one row per committed transition — `revision`, event `name`, `capability`, `bindings` (JSON), `changes` (JSON change list) and `committed_at` (SQLite `CURRENT_TIMESTAMP`, UTC).
+- `events`: one row per committed transition or input — `revision`, event `name`, `capability`, `bindings` (JSON), `changes` (JSON change list) and `committed_at` (SQLite `CURRENT_TIMESTAMP`, UTC).
 
 Rules:
 
 - The specification hash is SHA-256 of the **exact source text**, so whitespace and comment edits count as a different specification.
 - On first open, the seed is validated and stored at revision `0`. On later opens the seed is ignored, and the stored hash MUST match the specification (otherwise `DomainError`).
 - `commit(action, expected_revision)` runs in one `BEGIN IMMEDIATE` transaction. It re-reads the state, requires its revision to equal `expected_revision` (otherwise `Conflict`), applies the action ([§8](#8-transitions)), and writes the new state at `revision + 1` together with its event. On any failure nothing is written. An action that returns a value is refused ([§3.7](#37-returned-values)).
+
+#### 9.2.1 Inputs
+
+*New since v0.9.* `take_in(name, bindings, given)` records an input ([§3.8](#38-input)): the ID of the new record and of each existing one, and a value for each given field. On the command line this is `intent input NAME`, with `alias=ID` for each parameter and `alias.field=VALUE` for each given field. A given field that is left out is `null`, which MUST be allowed by its type.
+
+It runs in one `BEGIN IMMEDIATE` transaction:
+
+1. If an event of the same input has the same ID for the new record, the input was **reported before**. If all IDs and given values are the same as in that event, nothing changes and the result is that event. Otherwise → `DomainError`. The values the record has now don't matter.
+2. The ID of the new record MUST NOT exist in its entity, and the other IDs MUST exist. Otherwise → `DomainError`.
+3. The `requires` and `set` clauses are evaluated as in [§8](#8-transitions), and the resulting state is validated.
+4. While an attempt is open ([§9.4](#94-real-steps)), the input is refused with `DomainError`.
+5. The state is written at the next revision, together with an event. Its `capability` is the name of the input, and its change list has every field of the new record, with `null` as the value before.
+
+On any failure nothing is written. Unlike a commit, an input is also accepted without handlers in a database that is used for real steps, since it does not claim that a step was done.
 
 ### 9.3 Running an objective
 
@@ -738,11 +778,11 @@ Deliberate limitations of v0.9:
 3. **`str` to `ref` is checked at runtime.** Assigning or comparing a `str` with a `ref(E)` is allowed statically; a dangling reference is rejected when the transition runs.
 4. **Expressions fit on one line.** Only block quantifiers ([§3.6](#36-predicate-blocks)) span lines.
 
-Out of scope for v0.9 (see also the [README](README.md#limits)): entity creation and deletion, authorization, timers, human tasks, and action costs or priorities.
+Out of scope for v0.9 (see also the [README](README.md#limits)): deleting records, creating them as a step of a plan, authorization, timers, human tasks, and action costs or priorities.
 
 ## 11. Conformance
 
-`tests/test_runtime.py`, `tests/test_effects.py` and `tests/test_commands.py` are the executable conformance suite for the behaviour above. Notable cases:
+`tests/test_runtime.py`, `tests/test_inputs.py`, `tests/test_effects.py` and `tests/test_commands.py` are the executable conformance suite for the behaviour above. Notable cases:
 
 | Section | Test |
 |---|---|
@@ -752,6 +792,7 @@ Out of scope for v0.9 (see also the [README](README.md#limits)): entity creation
 | §3.7 | `ReturnedValueTests` in `tests/test_runtime.py` and `tests/test_effects.py`, `ReturnedValueCrashTests` |
 | §4.1, §5 | `test_parser_resolves_unknown_bindings_and_disallows_code_execution`, `test_errors_report_the_offending_line` |
 | §4.2 | `test_implies_call_form_matches_infix_form` |
+| §3.8, §9.2.1 | `tests/test_inputs.py` |
 | §5.1–§5.3 | `test_expressions_are_statically_typed`, `test_enum_constants_are_scoped_to_their_enum` |
 | §5.4 | `test_nullable_fields_require_a_guard` |
 | §6.3 | `test_falsified_seed_rejected`, `test_dangling_reference_is_rejected_not_a_crash` |

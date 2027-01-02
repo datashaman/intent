@@ -42,7 +42,7 @@ def members(mask: int) -> Iterator[int]:
 class Independence:
     """What each ground action reads and writes. Sets of actions are bit masks over ``self.actions``.
 
-    Records are never created or deleted, and only fields some capability sets can change, so all of this
+    The planner never adds or removes records, and only fields some capability sets can change, so all of this
     is computed once per search. ``actions`` are (capability, bindings) pairs for every possible binding.
     """
 
