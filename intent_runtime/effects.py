@@ -7,9 +7,12 @@ or may not have happened, and nothing else runs until that is settled. docs/desi
 
 from __future__ import annotations
 
+import math
 import os
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +24,7 @@ from .runtime import (
     Journal,
     Outcome,
     StepFailed,
+    StepOpen,
     Values,
     returned_fields,
     returned_values,
@@ -106,6 +110,8 @@ class Handler:
 RECORD_ONLY = Handler(None)  # for capabilities with nothing real to do
 RETRY_DELAY = 1.0  # seconds before the first retry; doubled for each one after it
 LET_GO = 1.0  # seconds to wait for processes that were just killed to disappear
+AFTER_YOU = 1.0  # seconds that a run lets inputs go first, after each step
+LOOK_AGAIN = 0.02  # seconds between tries to get a lock
 
 
 def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, Handler], **options) -> list[Action]:
@@ -117,14 +123,19 @@ def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, H
     require(not unknown, f"Handlers for unknown capabilities: {', '.join(unknown)}")
     made_up = sorted(n for n in capabilities if journal.domain.capabilities[n].returns and not handlers[n].perform)
     require(not made_up, f"Needs a real step, because it returns a value: {', '.join(made_up)}")
-    with Lock(journal) as lock:
+    # The door is ours from planning until after each step, so each change from outside is followed by a step, or
+    # by the end of the run. There is no need to give up after a number of them.
+    options.setdefault("max_conflicts", math.inf)
+    with Lock(journal) as lock, Door(journal) as door:
         journal.allow_real_steps()
+        failed: Counter[Action] = Counter()  # also counts when something comes in before the next try
 
         def execute(action: Action, revision: int) -> int:
             handler = handlers[action.capability]
             if handler.perform is None:
-                return journal.commit(action, revision, record_only=True)
-            retries = 0
+                revision = journal.commit(action, revision, record_only=True)
+                door.let_others_in()
+                return revision
             while True:
                 attempt = journal.start(action, revision, handler.command)
                 report = perform(journal, handler, describe(journal, attempt, lock))
@@ -137,11 +148,14 @@ def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, H
                 else:
                     journal.settle(attempt, outcome, "handler", report.returned)
                 if outcome is Outcome.DONE:
+                    del failed[action]
+                    door.let_others_in()
                     return revision + 1
-                if retries >= handler.retries:
+                failed[action] += 1
+                if failed[action] > handler.retries:
+                    door.let_others_in()
                     raise StepFailed(action, report.error and report.error.removeprefix(DONE_BUT))
-                time.sleep(RETRY_DELAY * 2**retries)
-                retries += 1
+                door.let_others_in(RETRY_DELAY * 2 ** (failed[action] - 1))
 
         committed = []
         # We hold the lock, so whatever started this attempt is no longer running.
@@ -151,6 +165,31 @@ def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, H
             if find_out(journal, attempt, handler, lock) is Outcome.DONE:
                 committed.append(attempt.action)
         return committed + run(journal, objective, execute=execute, **options)
+
+
+def report(
+    journal: Journal,
+    name: str,
+    bindings: Mapping[str, str],
+    given: Values,
+    wait: float = math.inf,
+    waiting: Callable[[], None] = lambda: None,
+) -> tuple[dict[str, Any], bool]:
+    """Record an input, like ``Journal.take_in``, but wait until a real step that is going on is finished. Calls
+    ``waiting`` once if it has to wait, and raises Busy after ``wait`` seconds.
+
+    Don't call this from a handler for the same database: it would wait for the step that is waiting for it."""
+    attempt = journal.open_attempt()
+    if attempt is not None and attempt.key == os.environ.get("INTENT_KEY"):  # set for the commands of a step
+        raise StepOpen(attempt)
+    while True:
+        real = journal.has_real_steps()
+        with Visit(journal, wait, waiting) if real else nullcontext():
+            try:
+                return journal.take_in(name, bindings, given)
+            except StepOpen:
+                if real:  # nobody is working on that step any more, or we would still be waiting
+                    raise
 
 
 def resolve(journal: Journal, attempt_id: int, outcome: Outcome, returned: Values | None = None) -> None:
@@ -258,14 +297,19 @@ def find_out(journal: Journal, attempt: Attempt, handler: Handler, lock: Lock) -
     return report.outcome
 
 
+def beside(journal: Journal, suffix: str) -> str:
+    """The name of a file next to the database."""
+    filename = next(row[2] for row in journal.connection.execute("PRAGMA database_list") if row[1] == "main")
+    require(bool(filename), "Real steps need a database file, so that a crash cannot lose track of them")
+    return os.path.realpath(filename) + suffix
+
+
 class Lock:
     """An exclusive lock on a file next to the database. Child processes given the descriptor keep it locked,
     so it is only free once neither a run nor the processes it started are alive."""
 
     def __init__(self, journal: Journal):
-        filename = next(row[2] for row in journal.connection.execute("PRAGMA database_list") if row[1] == "main")
-        require(bool(filename), "Real steps need a database file, so that a crash cannot lose track of them")
-        self.filename = os.path.realpath(filename) + ".lock"
+        self.filename = beside(journal, ".lock")
         self.fd: int | None = None
 
     def renew(self) -> None:
@@ -298,3 +342,83 @@ class Lock:
         if self.fd is not None:
             os.close(self.fd)  # never LOCK_UN: that would also unlock it for a child that is still running
             self.fd = None
+
+
+def locked(fd: int, how: int, wait: float) -> bool:
+    """Lock the file, trying for at most ``wait`` seconds."""
+    import fcntl
+
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, how | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(LOOK_AGAIN)
+
+
+class Door:
+    """Lets inputs in between the steps of a run.
+
+    Whoever holds the lock on the ``.door`` file may change the state. A run holds it all the time, except for a
+    moment after each step. That moment is too short for others to notice by themselves, so an input also holds
+    the ``.queue`` file while it waits, together with any others, and the run only goes on once nobody does.
+
+    The system frees these locks if a process dies. They don't say whether a step is still going on, because
+    commands that outlive their run don't hold them: that is what Lock is for."""
+
+    def __init__(self, journal: Journal):
+        self.names = beside(journal, ".queue"), beside(journal, ".door")
+
+    def __enter__(self) -> Door:
+        self.queue, self.door = (os.open(name, os.O_RDWR | os.O_CREAT, 0o644) for name in self.names)
+        try:
+            self.take()
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_) -> None:
+        os.close(self.door)
+        os.close(self.queue)
+
+    def take(self) -> None:
+        """Take the door after everybody who is waiting for it now."""
+        import fcntl
+
+        # If they keep coming, or one of them hangs, don't wait for them any longer.
+        locked(self.queue, fcntl.LOCK_EX, AFTER_YOU)
+        fcntl.flock(self.door, fcntl.LOCK_EX)  # goes before those who are still waiting, as they only try now and then
+        fcntl.flock(self.queue, fcntl.LOCK_UN)
+
+    def let_others_in(self, seconds: float = 0) -> None:
+        """Let all waiting inputs go first, and any that come in the next ``seconds``."""
+        import fcntl
+
+        fcntl.flock(self.door, fcntl.LOCK_UN)
+        if seconds:
+            time.sleep(seconds)
+        self.take()
+
+
+class Visit(Door):
+    """How an input goes through the door, waiting at most ``wait`` seconds."""
+
+    def __init__(self, journal: Journal, wait: float, waiting: Callable[[], None]):
+        super().__init__(journal)
+        self.wait, self.waiting = wait, waiting
+
+    def take(self) -> None:
+        import fcntl
+
+        deadline = time.monotonic() + self.wait
+        for fd, how in ((self.queue, fcntl.LOCK_SH), (self.door, fcntl.LOCK_EX)):
+            if locked(fd, how, 0):
+                continue
+            if fd == self.door:
+                self.waiting()
+            if not locked(fd, how, deadline - time.monotonic()):
+                raise Busy("A real step is still going on. Nothing is recorded; report this again later")

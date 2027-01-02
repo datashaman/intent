@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import sqlite3
 import sys
 from dataclasses import asdict
@@ -11,7 +12,7 @@ from typing import Any
 from . import __version__
 from .commands import DEFAULT_TIMEOUT, load_handlers
 from .drafts import draft
-from .effects import Unsettled, resolve, run_with_handlers
+from .effects import Unsettled, report, resolve, run_with_handlers
 from .language import DomainError, Field, describe, parse, require
 from .mcp import NotCalled
 from .runtime import (
@@ -67,7 +68,7 @@ def values_from(journal: Journal, arguments: list[str]) -> dict[str, Any]:
     return typed(named(arguments, "--value must look like order.tracking=1Z999"), fields, "--value ")
 
 
-def take_in(journal: Journal, name: str, arguments: list[str]) -> dict[str, Any]:
+def take_in(journal: Journal, name: str, arguments: list[str], wait: float) -> dict[str, Any]:
     """Record an input. ``order=D-new`` says which record, and ``order.quantity=4`` gives a field of the new one."""
     source = journal.domain.inputs.get(name)
     known = ", ".join(journal.domain.inputs) or "none"
@@ -75,7 +76,11 @@ def take_in(journal: Journal, name: str, arguments: list[str]) -> dict[str, Any]
     texts = named(arguments, "Expected something like order=D-new or order.quantity=4")
     bindings = {k: text for k, text in texts.items() if "." not in k}
     values = {k: text for k, text in texts.items() if "." in k}
-    event, is_new = journal.take_in(name, bindings, typed(values, given_fields(journal.domain, source)))
+    require(wait >= 0, "--wait must be 0 or more")
+    given = typed(values, given_fields(journal.domain, source))
+    event, is_new = report(
+        journal, name, bindings, given, wait, lambda: print("Waiting for a real step", file=sys.stderr)
+    )
     return event | {"reported_before": not is_new}
 
 
@@ -170,6 +175,13 @@ def main() -> int:
     input_cmd.add_argument(
         "given", nargs="*", metavar="NAME=VALUE", help="which records, and what the new one holds: order=D order.sku=X"
     )
+    input_cmd.add_argument(
+        "--wait",
+        type=float,
+        default=math.inf,
+        metavar="S",
+        help="seconds to wait for a real step that is going on (default: until it is finished)",
+    )
     sub.add_parser("status")
     sub.add_parser("events")
     sub.add_parser("attempts", help="list real steps, including one whose outcome is not known yet")
@@ -259,7 +271,7 @@ def main() -> int:
                     "evaluations": evaluations(domain, state),
                 }
             elif args.command == "input":
-                output = take_in(journal, args.name, args.given)
+                output = take_in(journal, args.name, args.given, args.wait)
             elif args.command == "attempts":
                 output = [asdict(attempt) | {"action": str(attempt.action)} for attempt in journal.attempts()]
             elif args.command == "resolve":

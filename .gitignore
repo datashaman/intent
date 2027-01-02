@@ -5,6 +5,8 @@ __pycache__/
 .pytest_cache/
 *.db
 *.db.lock
+*.db.door
+*.db.queue
 *.db-journal
 *.egg-info/
 build/

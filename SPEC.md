@@ -522,10 +522,20 @@ It runs in one `BEGIN IMMEDIATE` transaction:
 1. If an event of the same input has the same ID for the new record, the input was **reported before**. If all IDs and given values are the same as in that event, nothing changes and the result is that event. Otherwise → `DomainError`. The values the record has now don't matter.
 2. The ID of the new record MUST NOT exist in its entity, and the other IDs MUST exist. Otherwise → `DomainError`.
 3. The `requires` and `set` clauses are evaluated as in [§8](#8-transitions), and the resulting state is validated.
-4. While an attempt is open ([§9.4](#94-real-steps)), the input is refused with `DomainError`.
+4. While an attempt is open ([§9.4](#94-real-steps)), the input is refused with `StepOpen`.
 5. The state is written at the next revision, together with an event. Its `capability` is the name of the input, and its change list has every field of the new record, with `null` as the value before.
 
 On any failure nothing is written. Unlike a commit, an input is also accepted without handlers in a database that is used for real steps, since it does not claim that a step was done.
+
+**During a run with handlers**, `take_in` would be refused most of the time. `report(journal, name, bindings, given, wait)` from `intent_runtime.effects` waits for its turn instead, and `intent input` uses it:
+
+- After every step, done or not, the run lets all waiting inputs go first, and then plans again if anything came in. It also lets them in while it waits before a retry. An input is therefore recorded as soon as the current step is finished, and not only at the end of the run.
+- The run waits at most 1 second for them each time, so that a constant stream of inputs can't stop it.
+- After `wait` seconds (`--wait`, by default no limit), the input is refused with `Busy` and nothing is recorded.
+- If the outcome of a step is unknown and no run is working on it, the input is refused at once with `StepOpen`. It can be reported again once the step is settled.
+- A handler MUST NOT report an input to its own database, since each would wait for the other. If a command of the step does so, this is noticed and refused.
+
+This uses locks on `<database>.door` and `<database>.queue`, which the system frees if a process dies. They only exist once the database has been run with handlers.
 
 ### 9.3 Running an objective
 
@@ -535,7 +545,7 @@ On any failure nothing is written. Unlike a commit, an input is also accepted wi
 2. Plan. If the plan is empty, stop and return the committed actions.
 3. Commit each planned action in turn, with the revision from the previous commit.
 4. If an action fails ([§9.4](#94-real-steps)), rule it out for the rest of the run and go back to step 1.
-5. On `Conflict`, go back to step 1. After more than `max_conflicts` (default 3) conflicts, re-raise it.
+5. On `Conflict`, go back to step 1. After more than `max_conflicts` (default 3) conflicts in a row, without committing anything in between, re-raise it. *New since v0.9:* before, all conflicts of a run counted. A run with handlers has no limit, since only an input can cause one there, and it takes at least one step between them.
 
 Running an objective that already holds commits nothing. A run interrupted part-way can be resumed by running the same objective again.
 
@@ -767,6 +777,7 @@ All errors derive from `DomainError` (itself a `ValueError`):
 | `StepFailed` | A real step was not done ([§9.4](#94-real-steps)). `run` handles this itself by planning around it |
 | `Blocked` | A kind of `NoPlan`: there is no plan without the steps that failed in this run |
 | `Unsettled` | A real step may or may not have happened, and a person has to find out |
+| `StepOpen` | An input was refused, because the outcome of a real step is not known |
 | `Busy` | Another run with handlers, or a process it started, is still working on the database |
 
 ## 10. Limitations and out of scope

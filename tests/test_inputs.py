@@ -7,12 +7,15 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from intent_runtime.effects import Handler, Unsettled, resolve, run_with_handlers
+from intent_runtime.effects import RECORD_ONLY, Busy, Handler, NotDone, Unsettled, report, resolve, run_with_handlers
 from intent_runtime.language import DomainError, Rejected, parse
-from intent_runtime.runtime import Journal, NoPlan, Outcome, achieved, plan, validate_state
+from intent_runtime.runtime import Conflict, Journal, NoPlan, Outcome, StepOpen, achieved, plan, run, validate_state
 
 ROOT = Path(__file__).resolve().parent.parent
 WAREHOUSE = (ROOT / "examples" / "warehouse" / "warehouse.intent").read_text()
@@ -44,6 +47,10 @@ input deliver(new delivery: Delivery, stock: Stock):
     set stock.capacity += delivery.quantity
     set stock.available = stock.available + delivery.quantity
     emits GoodsDelivered
+
+objective reserve_all:
+    ensure forall order in Order:
+        order.paid implies order.status != pending
 
 objective a_payment:
     ensure exists p in Payment:
@@ -371,17 +378,285 @@ class RealStepsTests(InputCase):
 
         def ship(step):
             self.assertFalse(other.take_in(*RECEIVE)[1])  # a repeat needs no change, so it is no problem
-            with self.assertRaisesRegex(DomainError, r"ship\(order=A-small\), is in progress.*report pay again"):
+            with self.assertRaisesRegex(StepOpen, r"not known yet whether attempt 3, ship\(order=A-small\), was done"):
                 other.take_in(*PAY)
             raise RuntimeError("lost the connection")
 
         with self.assertRaises(Unsettled) as stopped:
             run_with_handlers(journal, "fulfil_orders", self.handlers(ship))
-        with self.assertRaisesRegex(DomainError, "its outcome is not known yet"):
-            other.take_in(*PAY)
+        with self.assertRaises(StepOpen):  # waiting would not help, so this doesn't
+            report(other, *PAY, waiting=self.fail)
         resolve(journal, stopped.exception.attempt.id, Outcome.NOT_DONE)
         self.assertTrue(other.take_in(*PAY)[1])
         self.assert_history_explains_state(journal)
+
+
+class TurnTests(InputCase):
+    """Inputs that are reported while a run is busy."""
+
+    def setUp(self):
+        super().setUp()
+        self.reporters, self.errors = [], []
+        self.addCleanup(lambda: [reporter.join() for reporter in self.reporters])
+
+    def handlers(self, perform=lambda step: None, **options):
+        def wrapped(step):
+            perform(step)
+            return {name: step.key for name in step.returns} or None
+
+        return {name: Handler(wrapped, **options) for name in self.domain.capabilities}
+
+    def report_soon(self, *what):
+        """Report something from another thread. Returns once that is waiting for its turn."""
+        waiting = threading.Event()
+
+        def reporter():
+            with Journal(self.db, SPEC, self.domain, self.seed) as journal:
+                try:
+                    report(journal, *what, waiting=waiting.set)
+                except BaseException as exc:
+                    self.errors.append(exc)
+                    waiting.set()
+
+        self.reporters.append(threading.Thread(target=reporter))
+        self.reporters[-1].start()
+        self.assertTrue(waiting.wait(10))
+
+    def finish(self, journal):
+        for reporter in self.reporters:
+            reporter.join()
+        self.assertEqual(self.errors, [])
+        self.assert_history_explains_state(journal)
+        return [event["capability"] for event in journal.events()]
+
+    def delivery(self, number):
+        given = {"delivery.quantity": 1, "delivery.stock": "south"}
+        return "deliver", {"delivery": f"L{number}", "stock": "south"}, given
+
+    def test_all_waiting_inputs_go_before_the_next_step(self):
+        def perform(step):
+            if step.action.capability == "pack" and not self.reporters:
+                for number in range(3):
+                    self.report_soon(*self.delivery(number))
+
+        journal = self.open()
+        run_with_handlers(journal, "fulfil_orders", self.handlers(perform))
+        steps = ["reserve", "pack", *["deliver"] * 3, "ship", "reserve", "pack", "ship"]
+        self.assertEqual(self.finish(journal), steps)
+
+    def test_steps_that_are_only_recorded_also_let_inputs_in(self):
+        def perform(step):
+            if not self.reporters:
+                self.report_soon(*self.delivery(1))
+                self.report_soon(*self.delivery(2))
+
+        journal = self.open()
+        handlers = {name: RECORD_ONLY for name in self.domain.capabilities} | {"ship": self.handlers(perform)["ship"]}
+        run_with_handlers(journal, "fulfil_orders", handlers)
+        self.assertEqual(self.finish(journal)[:5], ["reserve", "pack", "ship", "deliver", "deliver"])
+
+        real = Journal.commit
+
+        def commit(journal, action, *args, **options):  # something comes in just before a step is recorded
+            if len(self.reporters) < 4:
+                self.report_soon(*self.delivery(len(self.reporters) + 1))
+            return real(journal, action, *args, **options)
+
+        journal.take_in(*RECEIVE)
+        journal.take_in(*PAY)
+        with mock.patch.object(Journal, "commit", commit):
+            run_with_handlers(journal, "fulfil_orders", handlers)
+        self.assertEqual(self.finish(journal)[10:], ["reserve", "deliver", "pack", "deliver", "ship"])
+
+    def test_a_run_does_not_give_up_when_something_comes_in_after_every_step(self):
+        new = [("receive", {"order": "D"}, RECEIVE[2]), PAY, *map(self.delivery, range(20))]
+
+        def perform(step):
+            if len(self.reporters) < 8:
+                self.report_soon(*new[len(self.reporters)])
+
+        journal = self.open()
+        done = run_with_handlers(journal, "fulfil_orders", self.handlers(perform))
+        steps = self.finish(journal)
+        self.assertEqual(steps[1:16:2], ["receive", "pay", *["deliver"] * 6])
+        self.assertEqual(len(done), 9)  # so the run also shipped the order that came in
+        self.assertEqual(journal.snapshot()[1]["Order"]["D"]["status"], "shipped")
+
+    def test_a_run_without_handlers_gives_up_only_after_conflicts_in_a_row(self):
+        new = self.seed["Order"]["A-small"] | {"quantity": 1}
+        self.seed["Order"] = {f"o{i}": {**new} for i in range(4)}
+        del self.seed["Stock"]["north"]
+        for every in (2, 1):  # something comes in before every second try to record a step, or before every one
+            self.db = self.directory / f"{every}.db"
+            journal, other, tries = self.open(), self.open(), []
+
+            def execute(action, revision, journal=journal, other=other, tries=tries, every=every):
+                if len(tries) % every == 0:
+                    other.take_in(*self.delivery(len(tries)))
+                tries.append(action)
+                return journal.commit(action, revision)
+
+            if every == 2:
+                self.assertEqual(len(run(journal, "reserve_all", execute=execute)), 4)
+                self.assertEqual(len(tries), 8)
+            else:
+                with self.assertRaises(Conflict):
+                    run(journal, "reserve_all", execute=execute)
+                self.assertEqual(len(tries), 4)
+
+    def test_something_that_comes_in_during_a_retry_does_not_add_tries(self):
+        def perform(step):
+            if step.action.capability == "ship":
+                if len(self.reporters) < 5:  # more often than a run without handlers would put up with
+                    self.report_soon(*self.delivery(len(self.reporters)))
+                raise NotDone("closed")
+
+        journal = self.open()
+        with mock.patch("intent_runtime.effects.RETRY_DELAY", 0.01), self.assertRaises(NoPlan):
+            run_with_handlers(journal, "fulfil_orders", self.handlers(perform, retries=5))
+        self.finish(journal)
+        tries = [str(a.action) for a in journal.attempts() if a.outcome is Outcome.NOT_DONE]
+        self.assertEqual(tries.count("ship(order=A-small)"), 6)
+
+    def test_an_input_also_comes_in_after_a_step_that_failed(self):
+        def perform(step):
+            if not self.reporters:
+                self.report_soon(*self.delivery(1))
+                raise NotDone("closed")
+
+        journal = self.open()
+        run_with_handlers(journal, "fulfil_orders", self.handlers(perform))
+        self.assertEqual(self.finish(journal)[:2], ["deliver", "reserve"])
+
+    def test_each_time_an_action_is_done_it_gets_all_its_tries(self):
+        source = """domain d
+entity S:
+    n: int
+capability add(s: S):
+    set s.n += 1
+    emits Added
+objective two:
+    ensure forall s in S:
+        s.n == 2
+"""
+        tries = []
+
+        def perform(step):
+            tries.append(step.key)
+            if len(tries) % 2:
+                raise NotDone("try again")
+
+        with (
+            Journal(self.db, source, parse(source), {"S": {"one": {"n": 0}}}) as journal,
+            mock.patch("intent_runtime.effects.RETRY_DELAY", 0.01),
+        ):
+            done = run_with_handlers(journal, "two", {"add": Handler(perform, retries=1)})
+        self.assertEqual((len(done), len(tries)), (2, 4))
+
+    def test_an_input_can_stop_waiting(self):
+        other = self.open()
+
+        def perform(step):
+            with self.assertRaisesRegex(Busy, "Nothing is recorded"):
+                report(other, *PAY, wait=0.05)
+            with mock.patch.dict(os.environ, {"INTENT_KEY": step.key}), self.assertRaises(StepOpen):
+                report(other, *PAY)  # from a command of this very step, which would wait for itself
+
+        journal = self.open()
+        other.take_in(*RECEIVE)
+        run_with_handlers(journal, "fulfil_orders", self.handlers(perform))
+        self.assertNotIn("pay", self.finish(journal))
+        report(other, *PAY, wait=0)
+
+    def test_an_input_that_hangs_does_not_stop_a_run(self):
+        import fcntl
+
+        journal = self.open()
+        with (
+            open(f"{os.path.realpath(self.db)}.queue", "w") as queue,
+            mock.patch("intent_runtime.effects.AFTER_YOU", 0.05),
+        ):
+            fcntl.flock(queue, fcntl.LOCK_SH)
+            run_with_handlers(journal, "fulfil_orders", self.handlers())
+        self.assertEqual(len(journal.events()), 6)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_nothing_is_lost_or_doubled_if_a_run_dies(self):
+        """Kill a run before every database statement and around every step, while something is being reported."""
+        self.seed["Order"] = {"A": self.seed["Order"]["A-small"]}
+        world = self.directory / "world"
+        for when in range(1, 200):
+            self.db = self.directory / f"{when}.db"
+            self.open()
+            world.write_text("")
+            ready, tell = os.pipe()
+            reporter = os.fork()
+            if reporter == 0:
+                try:
+                    os.close(tell)
+                    os.read(ready, 1)  # the first step has started, or the run is dead already
+                    with Journal(self.db, SPEC, self.domain, self.seed) as journal:
+                        report(journal, *RECEIVE)
+                    os._exit(0)
+                except StepOpen:
+                    os._exit(3)
+                finally:
+                    os._exit(1)
+            runner = os.fork()
+            if runner == 0:
+                try:
+                    points = 0
+
+                    def point(_=None, when=when):
+                        nonlocal points
+                        points += 1
+                        if points == when:
+                            os.kill(os.getpid(), signal.SIGKILL)
+
+                    def perform(step, tell=tell):
+                        point()
+                        os.write(tell, b"!")
+                        with world.open("a") as file:
+                            file.write(step.key + "\n")
+                        point()
+
+                    with Journal(self.db, SPEC, self.domain, self.seed) as journal:
+                        journal.connection.set_trace_callback(point)
+                        run_with_handlers(journal, "fulfil_orders", self.handlers(perform))
+                    os._exit(0)
+                finally:
+                    os._exit(1)
+            os.close(tell)
+            os.close(ready)
+            ran, reported = (os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) for pid in (runner, reporter))
+            self.assertIn(ran, (0, -signal.SIGKILL))
+            self.assertIn(reported, (0, 3) if ran else (0,))
+            with Journal(self.db, SPEC, self.domain, self.seed) as journal:
+                done = world.read_text().split()
+                attempt = journal.open_attempt()
+                if attempt:
+                    self.assertFalse(journal.take_in(*RECEIVE)[1]) if reported == 0 else None
+                    outcome = Outcome.DONE if attempt.key in done else Outcome.NOT_DONE
+                    values = {"order.tracking": attempt.key} if attempt.action.capability == "ship" else None
+                    resolve(journal, attempt.id, outcome, values if attempt.key in done else None)
+                self.assertEqual(report(journal, *RECEIVE)[1], reported != 0)
+                run_with_handlers(journal, "fulfil_orders", self.handlers())
+                names = [event["capability"] for event in journal.events()]
+                self.assertEqual(sorted(names), ["pack", "receive", "reserve", "ship"])
+                self.assert_history_explains_state(journal)
+            if ran == 0:
+                break
+        self.assertEqual(ran, 0)
+        self.assertGreater(when, 20)
+
+    def test_an_input_does_not_need_a_run(self):
+        # Nor the files that go with it, if the database is not used for real steps.
+        report(self.open(), *RECEIVE, waiting=self.fail)
+        self.assertEqual([path.name for path in self.directory.iterdir()], ["intent.db"])
+        journal = self.open()
+        journal.allow_real_steps()
+        report(journal, *PAY, waiting=self.fail)
+        self.finish(journal)
 
 
 class CommandLineTests(InputCase):
@@ -431,6 +706,39 @@ class CommandLineTests(InputCase):
                 self.assertEqual(code, 1)
                 self.assertIn(message, error)
         self.assertEqual(self.intent("status")[1]["revision"], 2)
+
+    def test_waiting_for_a_command(self):
+        (self.directory / "w.intent").write_text(SPEC)
+        (self.directory / "w.seed.json").write_text(json.dumps(self.seed))
+        # The first step reports that it has started, and then runs until it is told to stop. The others do nothing.
+        script = "import os, sys, time\nif not os.path.exists('up'):\n    open('up', 'w').close()\n"
+        script += "    while not os.path.exists('stop'): time.sleep(0.01)\n"
+        script += 'print(\'{"order.tracking": "1Z999"}\')'
+        (self.directory / "step.py").write_text(script)
+        command = f"command = [{json.dumps(sys.executable)}, 'step.py']\n"
+        handlers = "".join(f"[{name}]\n{command}" for name in self.domain.capabilities)
+        (self.directory / "handlers.toml").write_text(handlers)
+        environment = {"cwd": self.directory, "env": {"PYTHONPATH": str(ROOT)}, "text": True}
+        start = [sys.executable, "-m", "intent_runtime", "--spec", "w.intent"]
+        receive = "input", "receive", "order=D", "order.sku=WIDGET", "order.quantity=4"
+        pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+        with subprocess.Popen(
+            [*start, "run", "fulfil_orders", "--handlers", "handlers.toml"], **environment, **pipes
+        ) as run:
+            try:
+                while not (self.directory / "up").exists() and run.poll() is None:
+                    time.sleep(0.01)
+                code, error = self.intent(*receive, "--wait", "0")
+                self.assertEqual((code, error.count("Nothing is recorded")), (1, 1))
+                self.assertIn("--wait must be 0 or more", self.intent(*receive, "--wait", "-1")[1])
+                with subprocess.Popen([*start, *receive], **environment, **pipes) as reporter:
+                    self.assertEqual(reporter.stderr.readline(), "Waiting for a real step\n")
+                    (self.directory / "stop").touch()
+                    event = json.loads(reporter.communicate(timeout=20)[0])
+                self.assertEqual((event["revision"], event["reported_before"]), (2, False))
+            finally:
+                (self.directory / "stop").touch()
+            self.assertEqual(json.loads(run.communicate(timeout=20)[0])["revision"], 7)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Design: adding records to a running database
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. The first two are built; SPEC [§9.1.3](../SPEC.md#913-independent-actions), [§3.8](../SPEC.md#38-input) and [§9.2.1](../SPEC.md#921-inputs) describe them exactly. Until the third is, an input is refused while a real step is going on.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. All but the last are built; SPEC [§9.1.3](../SPEC.md#913-independent-actions), [§3.8](../SPEC.md#38-input) and [§9.2.1](../SPEC.md#921-inputs) describe them exactly.
 
 This would solve the biggest limit of [Intent as an MCP server](design-intent-as-mcp-server.md): "ship this new order" is impossible, because every order comes from the seed file.
 
@@ -95,7 +95,7 @@ While a real step is going on, the state is frozen, so that what the step predic
 
 So two things change in `run`:
 
-- **Before each step, it lets waiting inputs go first.**
+- **After each step, it lets waiting inputs go first**, but for at most 1 second. Without that limit, a constant stream of inputs kept a test run from starting its second step for the whole 15 seconds I let it try.
 - **It only counts conflicts in a row.** As long as it gets steps done, it goes on.
 
 No step was done twice in these trials. An order that comes in during a run is also picked up by that run, if it matters for the objective.

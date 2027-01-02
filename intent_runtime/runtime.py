@@ -79,6 +79,17 @@ class StepFailed(DomainError):
         self.action = action
 
 
+class StepOpen(DomainError):
+    """Nothing can change now: a real step is in progress, or its outcome is not known yet."""
+
+    def __init__(self, attempt: Attempt):
+        super().__init__(
+            f"Nothing is recorded, because it is not known yet whether attempt {attempt.id}, {attempt.action}, was "
+            "done. Report this again once that is settled"
+        )
+        self.attempt = attempt
+
+
 class Blocked(NoPlan):
     """No legal plan exists without the steps that failed in this run."""
 
@@ -724,7 +735,8 @@ class Journal:
 
     def take_in(self, name: str, bindings: Mapping[str, str], given: Values) -> tuple[dict[str, Any], bool]:
         """Record an input. Returns its event, and whether it is new: if the same thing was reported before,
-        nothing changes and the event is the earlier one."""
+        nothing changes and the event is the earlier one. Raises StepOpen during a real step; effects.report
+        waits for it instead."""
         source = self.domain.inputs.get(name)
         require(source is not None, f"Unknown input: {name}")
         values = given_values(self.domain, source, bindings, given)
@@ -737,10 +749,7 @@ class Journal:
             new_state, changes = arrival(self.domain, state, source, bindings, values)
             attempt = self.open_attempt()
             if attempt is not None:
-                raise DomainError(
-                    f"Attempt {attempt.id}, {attempt.action}, is in progress, or its outcome is not known yet. Nothing "
-                    f"is recorded; report {name} again once that is settled"
-                )
+                raise StepOpen(attempt)
             self._write(revision + 1, new_state, source.event, name, dict(bindings), changes)
         return self.events(revision + 1)[0], True
 
@@ -899,12 +908,13 @@ def run(
     journal: Journal,
     objective: str,
     max_states: int = 10000,
-    max_conflicts: int = 3,
+    max_conflicts: float = 3,
     solver: str = "builtin",
     time_limit: float = 60,
     execute: Callable[[Action, int], int] | None = None,
 ) -> list[Action]:
-    """Resume from durable state and replan after concurrent modifications.
+    """Resume from durable state and replan after concurrent modifications. Gives up after more than
+    ``max_conflicts`` of those in a row, without an action in between.
 
     ``execute`` carries out one action at the given revision and returns the new one. By default actions are
     only recorded; see effects.run_with_handlers for doing real work. If it raises StepFailed, that action is
@@ -935,6 +945,7 @@ def run(
             for action in proposed.actions:
                 revision = (execute or journal.commit)(action, revision)
                 committed.append(action)
+                conflicts = 0
         except StepFailed as failure:
             failures[failure.action] = failure
         except Conflict:
