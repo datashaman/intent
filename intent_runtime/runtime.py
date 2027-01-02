@@ -817,8 +817,9 @@ class Journal:
         """The event of this input with the same new record, if there is one. It must have had the same values.
         That is not what the record holds now, which may have changed since."""
         entity, new_id = source.parameters[source.new], bindings[source.new]
-        for event in self.events():
-            if event["capability"] == source.name and event["bindings"][source.new] == new_id:
+        # The text of the ID narrows it down without reading the whole history. It could be another record's ID too.
+        for event in self._events("capability = ? AND instr(bindings, ?)", source.name, json.dumps(new_id)):
+            if event["bindings"][source.new] == new_id:
                 before = event["bindings"] | {
                     f"{source.new}.{change['field']}": change["after"]
                     for change in event["changes"]
@@ -914,14 +915,17 @@ class Journal:
         require(updated.rowcount == 1, f"Attempt {attempt.id} is not open")
 
     def open_attempt(self) -> Attempt | None:
-        return next((attempt for attempt in self.attempts() if attempt.outcome is None), None)
+        return next(iter(self._attempts("outcome IS NULL")), None)
 
     def attempts(self) -> list[Attempt]:
+        return self._attempts("TRUE")
+
+    def _attempts(self, condition: str) -> list[Attempt]:
         if not self.has_real_steps():
             return []
         rows = self.connection.execute(
             "SELECT id,key,revision,capability,bindings,outcome,command,tries,started_at,ended_at,settled_by,error "
-            "FROM attempts ORDER BY id"
+            f"FROM attempts WHERE {condition} ORDER BY id"
         )
         return [
             Attempt(
@@ -937,10 +941,13 @@ class Journal:
         ]
 
     def events(self, since: int = 0) -> list[dict[str, Any]]:
+        return self._events("revision >= ?", since)
+
+    def _events(self, condition: str, *values: Any) -> list[dict[str, Any]]:
         rows = self.connection.execute(
-            "SELECT revision,name,capability,bindings,changes,committed_at FROM events WHERE revision >= ? "
+            f"SELECT revision,name,capability,bindings,changes,committed_at FROM events WHERE {condition} "
             "ORDER BY revision",
-            (since,),
+            values,
         )
         return [
             {

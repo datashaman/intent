@@ -36,6 +36,14 @@ Finished records hardly matter, because Intent leaves out steps that can never h
 | 40 | over 50 s | 12 states, < 0.1 s |
 | 1,000 | not attempted | 12 states, 0.6 s |
 
+They do still take some time and memory. This is planning to ship one new order:
+
+| Shipped orders | v0.11.0 | Since then |
+|---|---:|---:|
+| 10,000 | 6 s, 5.4 GB | 2 s, 0.2 GB |
+| 20,000 | out of memory | 5 s, 0.3 GB |
+| 40,000 | not attempted | 10 s, 0.5 GB |
+
 ## One record out of many
 
 An objective about one record, such as `ship_order(order=o1)`, hardly depends on how many others are waiting. These all want the same product, which is in two warehouses:
@@ -53,7 +61,7 @@ Each order that is shipped this way is decided by itself, so it may take what an
 
 - **Impossible rosters**, unless you use clingo. The staffing rules link the shifts, so few orders can be skipped. With too few senior shifts available, 4 days and 4 workers took 2,847 states and 6 s, and 5 workers reached the limit.
 - **Steps that compete for the same thing**, such as reservations from the same stock. Every combination has to be considered.
-- **`analyse`**, which always looks at every state.
+- **`analyse`**, which always looks at every state. In the warehouse, 8 shipped orders are already too many, because each could still be cancelled. [Cleaning up old records](design-removing-records.md) will help here.
 
 ## Using clingo
 

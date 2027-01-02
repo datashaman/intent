@@ -194,6 +194,47 @@ class TakeInTests(InputCase):
         self.assertEqual(state["Stock"]["south"], {"sku": "WIDGET", "capacity": 12, "available": 12})
         self.assert_history_explains_state(journal)
 
+    def test_any_id_is_found_again(self):
+        # Quotes, other alphabets, and even what is not valid text: a command line can contain all of these.
+        for i, new_id in enumerate(
+            ('a"b', "a\\b", "it's", "%", "_", "\u00e9", "\U0001f4e6", "a\x00b", "\udc80", " ", "D", "d")
+        ):
+            with self.subTest(new_id), Journal(self.directory / f"{i}.db", SPEC, self.domain, self.seed) as journal:
+                given = RECEIVE[2]
+                event, is_new = journal.take_in("receive", {"order": new_id}, given)
+                self.assertTrue(is_new)
+                self.assertEqual(journal.take_in("receive", {"order": new_id}, given), (event, False))
+                self.refused(
+                    journal,
+                    DomainError,
+                    "reported before",
+                    "receive",
+                    {"order": new_id},
+                    {**given, "order.quantity": 5},
+                )
+
+    def test_another_record_with_the_same_id_is_not_a_report(self):
+        journal = self.open()
+        journal.take_in(*RECEIVE)
+        journal.take_in("receive", {"order": "P"}, {"order.sku": "WIDGET", "order.quantity": 5})
+        journal.take_in("pay", {"payment": "D", "order": "P"}, {"payment.amount": 20})  # payment D, for order P
+        self.assertTrue(journal.take_in(*PAY)[1])  # payment P, for order D
+        self.assertFalse(journal.take_in(*PAY)[1])
+
+    def test_only_the_same_report_is_read_from_the_history(self):
+        # Reading all of it takes longer every day. What can't be read shows that it isn't.
+        journal = self.open()
+        journal.allow_real_steps()
+        journal.take_in(*RECEIVE)
+        journal.take_in(*PAY)
+        journal.connection.execute("UPDATE events SET changes='unreadable' WHERE capability='receive'")
+        journal.connection.execute(
+            "INSERT INTO attempts(key,revision,capability,bindings,outcome) VALUES('k',0,'pack','unreadable','done')"
+        )
+        self.assertFalse(journal.take_in(*PAY)[1])
+        self.assertTrue(journal.take_in("pay", {"payment": "Q", "order": "C-unpaid"}, {"payment.amount": 1})[1])
+        self.assertIsNone(journal.open_attempt())
+
     def test_what_must_be_given(self):
         journal = self.open()
         name, bindings, given = RECEIVE

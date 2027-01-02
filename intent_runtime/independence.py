@@ -125,40 +125,64 @@ class Independence:
         self.steps = [step for step in steps if id(step) in possible]
         self.actions = [step.action for step in self.steps]
         self.scopes = [step.scope for step in self.steps]
-        self.writes = [set(step.sets) for step in self.steps]
         self.goals = [(node, inner, self.reads(node, inner)) for node, inner in self.parts(objective, scope)]
         self.index()
 
     def index(self) -> None:
-        rules: dict[Variable, set[Variable]] = {}  # variable -> everything read by the invariants that read it
-        for invariant in self.domain.invariants.values():
-            for node, scope in self.parts(invariant):
-                used = self.reads(node, scope)
-                for variable in used:
-                    rules.setdefault(variable, set()).update(used)
-        self.writers: dict[Variable, int] = {}
-        readers: dict[Variable, int] = {}
-        self.outcome_reads: list[set[Variable]] = []  # what decides whether the resulting state is legal
-        all_reads: list[set[Variable]] = []
-        for i, action in enumerate(self.actions):
-            cap, scope, written = self.domain.capabilities[action.capability], self.scopes[i], self.writes[i]
-            values: set[Variable] = set()
-            for effect in cap.effects:
-                values |= self.reads(effect.expression, scope)
-                if effect.operator != "=":
-                    alias, name = effect.target.split(".")
-                    values.add((*scope[alias], name))
-            checked = set().union(*(rules.get(variable, set()) for variable in written))
-            self.outcome_reads.append(values | (checked - written))
-            all_reads.append(values.union(checked, *(self.reads(node, scope) for node in cap.requires)))
-            for variable in written:
-                self.writers[variable] = self.writers.get(variable, 0) | 1 << i
-            for variable in all_reads[i]:
-                readers[variable] = readers.get(variable, 0) | 1 << i
-        self.interferes = [
-            self.changing(all_reads[i] | self.writes[i]) | self.union(readers, self.writes[i])
-            for i in range(len(self.actions))
-        ]
+        """Look up everything by field. A rule about all records reads thousands of fields, and as many actions can
+        break it, so each rule is kept once, and what follows from it is only worked out for actions that are tried."""
+        self.rules = [self.reads(*part) for rule in self.domain.invariants.values() for part in self.parts(rule)]
+        self.rules_on: dict[Variable, list[int]] = {}  # the rules that read a field
+        for k, used in enumerate(self.rules):
+            for variable in used:
+                self.rules_on.setdefault(variable, []).append(k)
+        self.writers: dict[Variable, list[int]] = {}
+        self.readers: dict[Variable, list[int]] = {}  # apart from what is read to check the rules
+        self.reading: list[set[Variable]] = []
+        for i, step in enumerate(self.steps):
+            self.reading.append(self.values(i).union(*(used for _, used in step.requires)))
+            for variable in step.sets:
+                self.writers.setdefault(variable, []).append(i)
+            for variable in self.reading[i]:
+                self.readers.setdefault(variable, []).append(i)
+        # Worked out when they are first needed.
+        self.rule_writers: dict[int, int] = {}
+        self.interfering: dict[int, int] = {}
+        self.deciding: dict[int, int] = {}
+
+    def values(self, i: int) -> set[Variable]:
+        """What the values that action ``i`` writes depend on."""
+        scope, found = self.steps[i].scope, set()
+        for effect in self.domain.capabilities[self.actions[i].capability].effects:
+            found |= self.reads(effect.expression, scope)
+            if effect.operator != "=":
+                alias, name = effect.target.split(".")
+                found.add((*scope[alias], name))
+        return found
+
+    def rules_for(self, i: int) -> set[int]:
+        """The rules that action ``i`` could break."""
+        return {k for variable in self.steps[i].sets for k in self.rules_on.get(variable, ())}
+
+    def interferes(self, i: int) -> int:
+        """Actions that write what ``i`` reads or writes, or read what it writes. To check a rule is to read all of
+        it, so any two actions that could break the same rule interfere."""
+        if i not in self.interfering:
+            written = self.steps[i].sets
+            mask = self.changing(self.reading[i].union(written)) | self.union(self.readers, written)
+            for k in self.rules_for(i):
+                if k not in self.rule_writers:
+                    self.rule_writers[k] = self.changing(self.rules[k])
+                mask |= self.rule_writers[k]
+            self.interfering[i] = mask
+        return self.interfering[i]
+
+    def decides(self, i: int) -> int:
+        """Actions that could change whether the state after ``i`` is legal."""
+        if i not in self.deciding:
+            checked = set().union(*(self.rules[k] for k in self.rules_for(i)))
+            self.deciding[i] = self.changing(self.values(i) | (checked - self.steps[i].sets.keys()))
+        return self.deciding[i]
 
     def step(self, action: Any) -> Step | None:
         """None if the action can never happen, because it would write a field twice."""
@@ -215,12 +239,12 @@ class Independence:
         children = node.args if isinstance(node, ast.Call) else ast.iter_child_nodes(node)
         return set().union(*(self.reads(child, scope) for child in children if isinstance(child, ast.expr)))
 
-    @staticmethod
-    def union(table: dict[Variable, int], variables: Iterable[Variable]) -> int:
-        mask = 0
+    def union(self, table: dict[Variable, list[int]], variables: Iterable[Variable]) -> int:
+        mask = bytearray(len(self.actions) // 8 + 1)
         for variable in variables:
-            mask |= table.get(variable, 0)
-        return mask
+            for i in table.get(variable, ()):
+                mask[i >> 3] |= 1 << (i & 7)
+        return int.from_bytes(mask, "little")
 
     def changing(self, variables: Iterable[Variable]) -> int:
         return self.union(self.writers, variables)
@@ -234,7 +258,7 @@ class Independence:
         def expand(i: int) -> int:
             if i not in needed:
                 results[i] = attempt(self.actions[i])
-                needed[i] = self.interferes[i] if results[i] is not None else self.enabling(i, state)
+                needed[i] = self.interferes(i) if results[i] is not None else self.enabling(i, state)
             return needed[i]
 
         best: list[int] | None = None
@@ -260,4 +284,4 @@ class Independence:
         for node in self.domain.capabilities[self.actions[i].capability].requires:
             if not boolean(evaluate(node, self.domain, state, self.scopes[i])):
                 return self.changing(self.reads(node, self.scopes[i]))
-        return self.changing(self.outcome_reads[i])  # a broken invariant or reference in the resulting state
+        return self.decides(i)  # a broken invariant or reference in the resulting state

@@ -1,6 +1,6 @@
 # Design: removing old records
 
-**Status:** accepted, including the recommendations in [§8](#8-decisions). [§9](#9-building-and-testing-it) lists the stages. None is built yet.
+**Status:** accepted, including the recommendations in [§8](#8-decisions). [§9](#9-building-and-testing-it) lists the stages. The first is built.
 
 Since v0.10, [new records can come in](design-adding-records.md) while Intent is in use. Nothing ever goes out, so a database only grows. I measured what that costs with the warehouse example, and tried out the ideas below in a copy of the code.
 
@@ -10,7 +10,7 @@ Since v0.10, [new records can come in](design-adding-records.md) while Intent is
 |---:|---|
 | 8 | `analyse ship_order` gives up at 10,000 states. It takes three times as many states for each finished order, because each one could still be cancelled |
 | 200 | `status` no longer shows an assistant everything. With a payment for each order, it leaves out 81 of the orders |
-| 10,000 | Planning to ship one order takes 7 seconds and 5.4 GB of memory |
+| 10,000 | Planning to ship one order takes 6 seconds and 5.4 GB of memory |
 | 20,000 | Planning ran out of memory: it was stopped at 6 GB |
 
 At 50 orders a day, 10,000 is about seven months.
@@ -28,15 +28,15 @@ At 50 orders a day, 10,000 is about seven months.
 Part of this has nothing to do with old records being there, but with how Intent handles them.
 
 - **The planner keeps the same list once for each order.** The rule "capacity = available + ordered" reads all orders, and the planner stores that whole list again for each of them. Keeping it once is enough.
-- **Each input reads the whole history**, to see whether it was reported before. The database can look up that one event.
+- **Each input reads the whole history**, to see whether it was reported before, and each step reads all earlier attempts. The database can look up the one that matters.
 
-| | Now | With the fix |
+| | v0.11.0 | With the fix |
 |---|---:|---:|
-| Planning with 10,000 finished orders | 6.9 s, 5.4 GB | 2.4 s, 0.2 GB |
-| Planning with 20,000 | out of memory | 5 s, 0.5 GB |
+| Planning with 10,000 finished orders | 6 s, 5.4 GB | 2 s, 0.2 GB |
+| Planning with 20,000 | out of memory | 5 s, 0.3 GB |
 | Looking for one input in 100,000 events | 0.5 s | < 0.01 s |
 
-I compared the old and the new planner on all examples and 400 random warehouses, and they agreed each time on which steps affect each other. The existing tests of the planner and of inputs pass with it too.
+I compared the old and the new planner on all examples, 300 random warehouses and 750 random puzzles. Each time they agreed on which steps affect each other, and found the same plan.
 
 **This also helps databases that exist already**, which the rest of this design can't. But it doesn't help `analyse` or `status`, and every step still has to go through all records.
 
@@ -115,7 +115,7 @@ Asking for a plan for a removed order says that it was removed and when, instead
 - **The file doesn't get smaller.** 20,000 orders with their history are 45 MB, and removing them adds to that.
 - **Existing databases can't use it**, because a database belongs to one exact spec. They do get the fixes of §2.
 
-With the fixes and the cleanup, a new order next to a history of 20,000 took 1.6 seconds in total, from the report to the last step. Nearly all of that was reading the history, which the second fix avoids. Without cleanup it was about 11.
+With the fixes and the cleanup, a new order next to a history of 20,000 took 1.6 seconds in total, from the report to the last step. Nearly all of that was reading the history, which the second fix avoids. Without cleanup it is about 9, with both fixes.
 
 The layout of the database doesn't change. Older versions refuse a spec with a `cleanup`, so they can't mishandle it.
 

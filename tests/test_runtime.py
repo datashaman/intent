@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import tokenize
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1162,6 +1163,68 @@ objective both:
         self.assertEqual(found.method, "independence")
         self.assertEqual([a.capability for a in found.actions], ["z_on", "y_on", "z_off", "x_on"])
 
+    def test_which_steps_interfere(self):
+        # One writes what the other reads or writes, also if it is only read to work out a value or check a rule.
+        steps = {
+            "needs_a": "requires not s.a\n    set s.b = true",
+            "sets_a": "set s.a = true",
+            "sets_b": "set s.b = true",
+            "copies_d": "set s.c = s.d",
+            "sets_d": "set s.d = true",
+            "adds": "set s.n += 1",
+            "sets_n": "set s.n = 5",
+            "sets_e": "set s.e = true",
+            "sets_f": "set s.f = true",
+            "sets_g": "set s.g = true",
+        }
+        source = "domain d\nentity S:\n    n: int\n" + "".join(f"    {name}: bool\n" for name in "abcdefg")
+        source += "".join(f"capability {name}(s: S):\n    {body}\n    emits E\n" for name, body in steps.items())
+        source += "invariant rule:\n    forall s in S:\n        s.e implies s.f\n"
+        source += "objective o:\n    ensure forall s in S:\n        s.g\n"
+        domain, state = parse(source), {"S": {"x": {"n": 0, **dict.fromkeys("abcdeg", False), "f": True}}}
+        found = Independence(domain, state, domain.objectives["o"], {}, actions(domain, state))
+        names = [action.capability for action in found.actions]
+        pairs = {(a, b) for i, a in enumerate(names) for j, b in enumerate(names) if found.interferes(i) >> j & 1}
+        expected = {
+            ("needs_a", "sets_a"),
+            ("needs_a", "sets_b"),
+            ("copies_d", "sets_d"),
+            ("adds", "sets_n"),
+            ("sets_e", "sets_f"),
+        }
+        self.assertEqual({(a, b) for a, b in pairs if names.index(a) < names.index(b)}, expected)
+        self.assertEqual(pairs, {(b, a) for a, b in pairs})
+
+    def test_what_makes_a_value_legal_is_found(self):
+        # Finishing breaks the rule at first. What helps is not in a precondition, but in the value that is set.
+        for effect in ("set s.n += 1", "set s.n = s.n + 1", "set s.n = s.m"):
+            with self.subTest(effect):
+                domain = parse(f"""domain d
+entity S:
+    n: int
+    m: int
+    done: bool
+capability finish(s: S):
+    {effect}
+    set s.done = true
+    emits E
+capability lower(s: S):
+    requires s.n > 0
+    set s.n -= 1
+    set s.m = 0
+    emits E
+invariant few:
+    forall s in S:
+        s.n <= 1
+objective o:
+    ensure forall s in S:
+        s.done
+""")
+                state = {"S": {"x": {"n": 1, "m": 2, "done": False}}}
+                self.assertEqual(
+                    [action.capability for action in plan(domain, state, "o").actions], ["lower", "finish"]
+                )
+
     def test_independent_orders_are_not_interleaved(self):
         _, domain, seed = load()
         seed["Order"] = {
@@ -1288,6 +1351,27 @@ objective both:
             self.assertEqual(len(found.actions), 6)
             examined.append(found.states_examined)
         self.assertEqual(examined[0], examined[1])
+
+    def test_finished_work_takes_little_memory(self):
+        # The rule about the capacity reads all orders. Keeping that for each of them took gigabytes.
+        domain = parse((ROOT / "examples" / "warehouse" / "warehouse.intent").read_text())
+        new = {"sku": "WIDGET", "quantity": 1, "paid": True, "status": "pending", "stock": None, "tracking": None}
+        old = {**new, "status": "shipped", "stock": "north", "tracking": "1Z999"}
+        used = []
+        for history in (400, 1600):
+            state = {
+                "Order": {"new": {**new}, **{f"old{i}": {**old} for i in range(history)}},
+                "Stock": {"north": {"sku": "WIDGET", "capacity": history + 1, "available": 1}},
+                "Payment": {},
+                "Delivery": {},
+            }
+            tracemalloc.start()
+            try:
+                self.assertEqual(len(plan(domain, state, "fulfil_orders").actions), 3)
+                used.append(tracemalloc.get_traced_memory()[1])
+            finally:
+                tracemalloc.stop()
+        self.assertLess(used[1], 6 * used[0])  # four times the orders; it was 11 times the memory
 
     def test_steps_that_become_possible_later_are_kept(self):
         # These need a number that only adding up reaches, one that is null at first, and a copy of that one.
