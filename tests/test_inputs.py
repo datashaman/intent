@@ -687,7 +687,7 @@ class CommandLineTests(InputCase):
         self.assertEqual(state["Payment"]["P"], {"amount": 20, "note": None, "gift": False})
         for message, *args in (
             ("Unknown input: ship. The spec has: receive, pay, deliver", "ship"),
-            ("receive also needs: order (the ID of the Order), order.sku (str)", "receive"),
+            ("receive needs: order (the ID of the Order), order.sku (str)", "receive"),
             ("order.quantity must be int, not four", "receive", "order=E", "order.sku=X", "order.quantity=four"),
             (
                 "payment.gift must be bool, not yes",

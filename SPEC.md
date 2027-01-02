@@ -90,7 +90,7 @@ input         := "input" WS NAME WS? "(" input_param (WS? "," input_param)* ")" 
 input_param   := WS? ["new" WS] NAME WS? ":" WS? NAME WS?   (exactly one with "new")
 
 invariant     := "invariant" WS NAME WS? ":" NEWLINE  predicate_block
-objective     := "objective" WS NAME WS? ":" NEWLINE  "ensure" WS predicate_block
+objective     := "objective" WS NAME WS? ["(" param (WS? "," param)* ")" WS?] ":" NEWLINE  "ensure" WS predicate_block
 evaluation    := "evaluation" WS NAME WS? ":" NEWLINE  predicate_block
 
 predicate_block := quantifier_header NEWLINE predicate_block   (body more deeply indented)
@@ -150,11 +150,19 @@ capability reserve(order: Order, stock: Stock):
 
 ### 3.5 `invariant`, `objective`, `evaluation`
 
-Each declares a named, closed boolean predicate (no free bindings). Names MUST be unique within their kind; an invariant and an objective MAY share a name.
+Each declares a named boolean predicate without free bindings, except for the parameters of an objective. Names MUST be unique within their kind; an invariant and an objective MAY share a name.
 
 - An **objective** body MUST begin with `ensure `, followed by a predicate block.
 - **Invariants** constrain every state ([§6.3](#63-state-validity)).
 - **Objectives** are goals for the planner ([§9](#9-planning-and-execution)).
+- An objective MAY have **parameters**, written as in a capability, to be about some records instead of all. *New since v0.9.*
+
+  ```text
+  objective ship_order(order: Order):
+      ensure order.status == shipped
+  ```
+
+  It is then used with the ID of an existing record for each parameter, written `ship_order(order=D-new)`. On the command line that is `intent run ship_order order=D-new`, and likewise for `plan` and `analyse`. In Python it is `Goal("ship_order", (("order", "D-new"),))`. A missing, unknown or superfluous ID is a `DomainError`. `intent status` leaves these objectives out. Steps of the plan can still change other records, if the shortest way needs that.
 - **Evaluations** are reported alongside a state and never enforced.
 
 ### 3.6 Predicate blocks
@@ -258,7 +266,7 @@ Levels 2–8 are Python's precedence. Infix `implies` is recognised **only at pa
 The first argument of `forall`, `exists` and `sum_where` MUST be a **binder** `alias in Entity`. The alias is in scope for the remaining arguments only.
 
 - In capability clauses, the initial scope is the capability's parameters.
-- In invariants, objectives and evaluations, the initial scope is empty.
+- In invariants, objectives and evaluations, the initial scope is empty, except for the parameters of an objective.
 - A binder MUST NOT reuse an alias already in scope (no shadowing).
 
 ## 5. Static validation
@@ -497,6 +505,8 @@ In each state, the breadth-first search tries only the legal actions in a **stro
 3. For each action in `T` that is not legal, `T` contains every action that writes a field read by the reason: the first precondition that fails or, if none does, whatever determines whether the resulting state is legal.
 
 If a plan exists from a state, some shortest plan starts with an action in `T`. Take a shortest plan, and the first action in it that belongs to `T`; rule 1 guarantees there is one. Rule 3 means it is already legal, since otherwise an earlier action would be in `T`. Rule 2 means it does not interfere with the actions before it, so it can be moved to the front. The search therefore still finds a shortest plan, and still exhausts the graph only if there is none.
+
+If only one part of the objective is false at the start, the search also uses a lower bound on the steps that are still needed. *New since v0.9.* It is the number of rounds after which that part could hold if, in each round, every action that could happen were done at once, with the collected values as above. States are then examined in order of the steps so far plus this bound, instead of only the steps so far. States from which the objective is never reached are not examined. This never misses a shortest plan, because one step can lower the bound by at most one. With it, an objective about one record does not get much slower when many others are waiting. It is not used for more parts, because it says little there.
 
 One such set is computed for each false part of the objective, in order, and the first with the fewest legal actions is used. The search stops looking once a set has at most one.
 
@@ -804,6 +814,7 @@ Out of scope for v0.9 (see also the [README](README.md#limits)): deleting record
 | §4.1, §5 | `test_parser_resolves_unknown_bindings_and_disallows_code_execution`, `test_errors_report_the_offending_line` |
 | §4.2 | `test_implies_call_form_matches_infix_form` |
 | §3.8, §9.2.1 | `tests/test_inputs.py` |
+| §3.5 | `OneRecordTests` in `tests/test_runtime.py` |
 | §5.1–§5.3 | `test_expressions_are_statically_typed`, `test_enum_constants_are_scoped_to_their_enum` |
 | §5.4 | `test_nullable_fields_require_a_guard` |
 | §6.3 | `test_falsified_seed_rejected`, `test_dangling_reference_is_rejected_not_a_crash` |

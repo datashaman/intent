@@ -107,6 +107,7 @@ class Domain:
     objectives: dict[str, ast.expr] = field(default_factory=dict)
     evaluations: dict[str, ast.expr] = field(default_factory=dict)
     inputs: dict[str, Input] = field(default_factory=dict)
+    objective_parameters: dict[str, dict[str, str]] = field(default_factory=dict)  # for those that have any
 
     @property
     def constants(self) -> set[str]:
@@ -303,6 +304,23 @@ def parse(source: str) -> Domain:
     return domain
 
 
+def parse_parameters(what: str, params: str) -> tuple[dict[str, str], list[str]]:
+    """The entity of each parameter, and the parameters that are marked as new."""
+    require(params.strip(), f"{what} needs at least one parameter")
+    bindings: dict[str, str] = {}
+    new = []
+    for param in params.split(","):
+        found = re.fullmatch(rf"\s*(new\s+)?({NAME})\s*:\s*({NAME})\s*", param)
+        require(found is not None, f"Invalid parameter: {param.strip()}")
+        is_new, alias, entity = found.groups()
+        check_name(alias, "Parameter")
+        require(alias not in bindings, f"Duplicate parameter {alias}")
+        bindings[alias] = entity
+        if is_new:
+            new.append(alias)
+    return bindings, new
+
+
 def declare(domain: Domain, checker: Checker, checks: list, head: str, number: int, body: list[Row]) -> None:
     match = re.fullmatch(rf"(entity|invariant|objective|evaluation)\s+({NAME})\s*:", head)
     if match:
@@ -316,22 +334,22 @@ def declare(domain: Domain, checker: Checker, checks: list, head: str, number: i
         table[name] = predicate
         checks.append((number, lambda: checker.predicate(predicate)))
         return
+    match = re.fullmatch(rf"objective\s+({NAME})\s*\((.*)\)\s*:", head)
+    if match:
+        name, params = match.groups()
+        require(name not in domain.objectives, f"Duplicate objective {name}")
+        parameters, new = parse_parameters(f"Objective {name}", params)
+        require(not new, f"Objective {name} cannot add a record; only an input can")
+        domain.objectives[name] = predicate = parse_predicate(body, objective=True)
+        domain.objective_parameters[name] = parameters
+        checks.append((number, lambda: checker.objective(name, parameters, predicate)))
+        return
     match = re.fullmatch(rf"(capability|input)\s+({NAME})\s*\((.*)\)\s*:", head)
     require(match is not None, f"Unknown declaration: {head}")
     kind, name, params = match.groups()
     # They share their names, because the journal records both the same way.
     require(name not in domain.capabilities and name not in domain.inputs, f"Duplicate {kind} {name}")
-    require(params.strip(), f"{kind.capitalize()} {name} needs at least one parameter")
-    bindings, new = {}, []
-    for param in params.split(","):
-        found = re.fullmatch(rf"\s*(new\s+)?({NAME})\s*:\s*({NAME})\s*", param)
-        require(found is not None, f"Invalid parameter: {param.strip()}")
-        is_new, alias, entity = found.groups()
-        check_name(alias, "Parameter")
-        require(alias not in bindings, f"Duplicate parameter {alias}")
-        bindings[alias] = entity
-        if is_new:
-            new.append(alias)
+    bindings, new = parse_parameters(f"{kind.capitalize()} {name}", params)
     if kind == "input":
         require(len(new) == 1, f"Input {name} must add exactly one new record, such as: new order: Order")
         cap = Input(name, bindings, new=new[0])
@@ -504,9 +522,16 @@ class Checker:
     def predicate(self, node: ast.expr) -> None:
         self.boolean(node, {}, frozenset())
 
+    def objective(self, name: str, parameters: dict[str, str], node: ast.expr) -> None:
+        self.entities(name, parameters)
+        self.boolean(node, parameters, frozenset())
+
+    def entities(self, name: str, parameters: dict[str, str]) -> None:
+        for entity in parameters.values():
+            require(entity in self.domain.entities, f"Unknown entity {entity} in {name}")
+
     def capability(self, cap: Capability) -> None:
-        for entity in cap.parameters.values():
-            require(entity in self.domain.entities, f"Unknown entity {entity} in {cap.name}")
+        self.entities(cap.name, cap.parameters)
         known: Known = frozenset()
         for node in cap.requires:
             # Preconditions are checked in order, so each may rely on earlier guards.

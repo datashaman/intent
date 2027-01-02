@@ -17,7 +17,9 @@ from .language import DomainError, Field, describe, parse, require
 from .mcp import NotCalled
 from .runtime import (
     SOLVERS,
+    Goal,
     Journal,
+    Objective,
     Outcome,
     achieved,
     analyse,
@@ -84,6 +86,12 @@ def take_in(journal: Journal, name: str, arguments: list[str], wait: float) -> d
     return event | {"reported_before": not is_new}
 
 
+def objective_from(name: str, arguments: list[str]) -> Objective:
+    """An objective, and the records it is about: ``order=D-new``."""
+    given = named(arguments, "Expected something like order=D-new")
+    return Goal(name, tuple(given.items())) if given else name
+
+
 def check(specs: list[Path], seed: Path | None) -> int:
     """Parse and type-check each spec, and validate its seed if there is one. Never opens a database."""
     if seed is not None and len(specs) > 1:
@@ -146,9 +154,11 @@ def main() -> int:
     parser.add_argument("--db", default="intent.db")
     parser.add_argument("--max-states", type=int, default=10000)
     sub = parser.add_subparsers(dest="command", required=True)
+    records = {"nargs": "*", "metavar": "NAME=ID", "help": "which record, if the objective is about one: order=D-new"}
     for name in ("plan", "run"):
         cmd = sub.add_parser(name)
         cmd.add_argument("objective")
+        cmd.add_argument("given", **records)
         cmd.add_argument(
             "--solver",
             choices=SOLVERS,
@@ -169,6 +179,7 @@ def main() -> int:
         help="classify whether an objective is a script, a free ordering, or needs planning",
     )
     analyse_cmd.add_argument("objective")
+    analyse_cmd.add_argument("given", **records)
     analyse_cmd.add_argument("--show", type=int, default=10, metavar="N", help="dead ends to list (default 10)")
     input_cmd = sub.add_parser("input", help="report something from outside, such as a new order")
     input_cmd.add_argument("name", metavar="INPUT", help="an input in the spec")
@@ -198,7 +209,11 @@ def main() -> int:
     )
     about_server = "how to start the server, or its address, followed by a command that prints an access token"
     tools_cmd.add_argument("server", nargs=argparse.REMAINDER, metavar="SERVER ...", help=about_server)
-    args = parser.parse_args()
+    args, more = parser.parse_known_args()
+    if more and ("given" not in args or any(text.startswith("-") for text in more)):
+        parser.error(f"unrecognized arguments: {' '.join(more)}")
+    if more:  # argparse stops looking for these after the first option
+        args.given += more
     if args.command == "analyze":
         args.command = "analyse"
     if args.command == "check":
@@ -211,15 +226,16 @@ def main() -> int:
         source = args.spec.read_text()
         domain = parse(source)
         seed = json.loads((args.seed or seed_for(args.spec)).read_text())
+        objective = objective_from(args.objective, args.given) if "objective" in args else ""
         with Journal(args.db, source, domain, seed) as journal:
             revision, state = journal.snapshot()
             if args.command == "plan":
                 proposed = plan(
-                    domain, state, args.objective, args.max_states, solver=args.solver, time_limit=args.time_limit
+                    domain, state, objective, args.max_states, solver=args.solver, time_limit=args.time_limit
                 )
                 output = {
                     "at_revision": revision,
-                    "objective": args.objective,
+                    "objective": str(objective),
                     "states_examined": proposed.states_examined,
                     "method": proposed.method,
                     "plan": [str(a) for a in proposed.actions],
@@ -228,16 +244,14 @@ def main() -> int:
                 options = {"max_states": args.max_states, "solver": args.solver, "time_limit": args.time_limit}
                 earlier = len(journal.attempts())
                 if args.handlers:
-                    committed = run_with_handlers(
-                        journal, args.objective, load_handlers(args.handlers, domain), **options
-                    )
+                    committed = run_with_handlers(journal, objective, load_handlers(args.handlers, domain), **options)
                 else:
-                    committed = run(journal, args.objective, **options)
+                    committed = run(journal, objective, **options)
                 revision, state = journal.snapshot()
                 output = {
                     "revision": revision,
-                    "objective": args.objective,
-                    "achieved": achieved(domain, state, args.objective),
+                    "objective": str(objective),
+                    "achieved": achieved(domain, state, objective),
                     "executed": [str(a) for a in committed],
                     "failed": [
                         {"action": str(a.action), "error": a.error}
@@ -247,10 +261,10 @@ def main() -> int:
                     "evaluations": evaluations(domain, state),
                 }
             elif args.command == "analyse":
-                analysis = analyse(domain, state, args.objective, args.max_states)
+                analysis = analyse(domain, state, objective, args.max_states)
                 output = {
                     "at_revision": revision,
-                    "objective": args.objective,
+                    "objective": str(objective),
                     "classification": analysis.classification,
                     "summary": analysis.summary,
                     "states_explored": analysis.states,
@@ -267,7 +281,11 @@ def main() -> int:
                 output = {
                     "revision": revision,
                     "state": state,
-                    "objectives": {name: achieved(domain, state, name) for name in domain.objectives},
+                    "objectives": {
+                        name: achieved(domain, state, name)
+                        for name in domain.objectives
+                        if name not in domain.objective_parameters
+                    },
                     "evaluations": evaluations(domain, state),
                 }
             elif args.command == "input":

@@ -36,6 +36,19 @@ Finished records hardly matter, because Intent leaves out steps that can never h
 | 40 | over 50 s | 12 states, < 0.1 s |
 | 1,000 | not attempted | 12 states, 0.6 s |
 
+## One record out of many
+
+An objective about one record, such as `ship_order(order=o1)`, hardly depends on how many others are waiting. These all want the same product, which is in two warehouses:
+
+| Waiting orders | Ship one | Ship all |
+|---:|---:|---:|
+| 4 | 6 states, < 0.1 s | 498 states, 0.4 s |
+| 5 | 6 states, < 0.1 s | 1,832 states, 2 s |
+| 30 | 6 states, 0.2 s | not attempted |
+| 100 | 6 states, 2 s | not attempted |
+
+Each order that is shipped this way is decided by itself, so it may take what another one needs.
+
 ## What is still slow
 
 - **Impossible rosters**, unless you use clingo. The staffing rules link the shifts, so few orders can be skipped. With too few senior shifts available, 4 days and 4 workers took 2,847 states and 6 s, and 5 workers reached the limit.

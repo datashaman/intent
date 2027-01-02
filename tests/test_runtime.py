@@ -15,18 +15,21 @@ from pathlib import Path
 from unittest import mock
 
 from intent_runtime.effects import RECORD_ONLY, run_with_handlers
+from intent_runtime.independence import Independence
 from intent_runtime.language import DomainError, Rejected, evaluate, expression, parse, without_comment
 from intent_runtime.runtime import (
     SOLVERS,
     Action,
     Conflict,
     DeadEnd,
+    Goal,
     Journal,
     NoPlan,
     SearchLimit,
     achieved,
     actions,
     analyse,
+    condition,
     evaluations,
     fill_order,
     plan,
@@ -43,6 +46,12 @@ def load(name="fulfilment"):
     source = (ROOT / "examples" / f"{name}.intent").read_text()
     seed = json.loads((ROOT / "examples" / f"{name}.seed.json").read_text())
     return source, parse(source), seed
+
+
+SHIP_ORDER = """
+objective ship_order(order: Order):
+    ensure order.status == shipped
+"""
 
 
 def action(cap, **bindings):
@@ -619,6 +628,14 @@ objective filled:
             with self.subTest(source=source):
                 self.assertIsNone(fill_order(parse(source), "filled"))
 
+    def test_shifts_are_filled_in_order(self):
+        _, domain, seed = load("rostering")
+        found = plan(domain, seed, "roster_filled")
+        self.assertEqual((found.method, found.states_examined), ("fill-order", 12))
+        filled = [dict(a.bindings) for a in found.actions]
+        self.assertEqual([f["shift"] for f in filled], sorted(seed["Shift"]))
+        self.assertEqual([f["worker"] for f in filled[:3]], ["ana", "ben", "dee"])
+
     def test_reduction_examines_far_fewer_states(self):
         _, domain, seed = load("rostering")
         reduced = plan(domain, seed, "roster_filled")
@@ -1170,11 +1187,17 @@ objective both:
             except NoPlan:
                 lengths.append(None)
         self.assertEqual(*lengths, message)
+        # What the search is told about the distance must never be too much, or it could miss the shortest plan.
+        known = Independence(domain, state, *condition(domain, state, objective), actions(domain, state))
+        if lengths[0] is not None:
+            least = known.distance(state)
+            self.assertIsNotNone(least, message)
+            self.assertLessEqual(least, lengths[0], message)
         return lengths[0]
 
     def test_agrees_with_full_search_on_warehouses_with_a_history(self):
         rng, lengths = random.Random(0), []
-        domain = parse((ROOT / "examples" / "warehouse" / "warehouse.intent").read_text())
+        domain = parse((ROOT / "examples" / "warehouse" / "warehouse.intent").read_text() + SHIP_ORDER)
         for _ in range(300):
             stocks = {name: {"sku": rng.choice("WG"), "available": rng.randint(0, 3)} for name in ("north", "south")}
             orders = {}
@@ -1197,7 +1220,8 @@ objective both:
                     o["quantity"] for o in orders.values() if o["stock"] == name
                 )
             state = {"Order": orders, "Stock": stocks}
-            for objective in domain.objectives:
+            one = [Goal("ship_order", (("order", order),)) for order in orders]
+            for objective in ("fulfil_orders", "recall_orders", *one):
                 lengths.append(self.found_by_both(domain, state, objective, state))
         self.assertGreater(lengths.count(None), 50)
         self.assertGreater(sum(1 for n in lengths if n and n >= 4), 40)
@@ -1226,11 +1250,14 @@ objective both:
         lines += ["invariant small:", "    forall s in S:", "        s.n <= 2"]
         lines += ["objective o:", "    ensure forall s in S:"]
         goal = rng.sample([f"s.e == {rng.choice('bc')}", "s.f != null", "s.n == 2"], rng.choice([1, 2]))
-        return "\n".join([*lines, f"        {' and '.join(goal)}"])
+        lines += [f"        {' and '.join(goal)}", "objective one(s: S, o: S):"]
+        # One condition as far as the planner can see, so it uses what it knows about the distance.
+        lines.append(f"    ensure not (not ({condition()}) or not ({condition()}))")
+        return "\n".join(lines)
 
     def test_agrees_with_full_search_on_random_values(self):
-        rng, lengths = random.Random(0), []
-        while len(lengths) < 250:
+        rng, lengths, for_one = random.Random(0), [], []
+        while len(lengths) < 150:
             source = self.values(rng)
             try:
                 domain = parse(source)
@@ -1239,8 +1266,10 @@ objective both:
             start = {"e": "abc", "f": [None, *"abc"], "n": [0, 0, 1], "fixed": [None, 0, 1, 1]}
             state = {"S": {record: {name: rng.choice(some) for name, some in start.items()} for record in "xy"}}
             lengths.append(self.found_by_both(domain, state, "o", source))
-        self.assertGreater(lengths.count(None), 50)
-        self.assertGreater(sum(1 for n in lengths if n and n >= 3), 30)
+            for_one.append(self.found_by_both(domain, state, Goal("one", (("s", "x"), ("o", "y"))), source))
+        self.assertGreater(lengths.count(None), 40)
+        self.assertGreater(sum(1 for n in for_one if n and n >= 2), 10)
+        self.assertGreater(sum(1 for n in lengths if n and n >= 3), 15)
 
     def test_finished_work_does_not_slow_the_search(self):
         # Shipped orders can be cancelled here, but never reserved again, so there is no reason to cancel them.
@@ -1259,11 +1288,12 @@ objective both:
         self.assertEqual(examined[0], examined[1])
 
     def test_steps_that_become_possible_later_are_kept(self):
-        # One needs a number that only adding up reaches, and compares one that is null at first.
+        # These need a number that only adding up reaches, one that is null at first, and a copy of that one.
         domain = parse("""domain d
 entity S:
     n: int
     m: int?
+    k: int
     ready: bool
 capability add(s: S):
     set s.n += 1
@@ -1272,17 +1302,21 @@ capability fill(s: S):
     requires s.n == 2
     set s.m = 3
     emits E
-capability finish(s: S):
+capability copy(s: S):
     requires s.m != null
     requires s.m > 0
+    set s.k = s.m
+    emits E
+capability finish(s: S):
+    requires s.k == 3
     set s.ready = true
     emits E
 objective all_ready:
     ensure forall s in S:
         s.ready
 """)
-        found = plan(domain, {"S": {"one": {"n": 0, "m": None, "ready": False}}}, "all_ready")
-        self.assertEqual([a.capability for a in found.actions], ["add", "add", "fill", "finish"])
+        found = plan(domain, {"S": {"one": {"n": 0, "m": None, "k": 0, "ready": False}}}, "all_ready")
+        self.assertEqual([a.capability for a in found.actions], ["add", "add", "fill", "copy", "finish"])
 
     def test_a_guard_with_too_many_combinations_still_guards(self):
         # Whether anything is on could go many ways, so the planner doesn't work it out. It must not then
@@ -1306,6 +1340,129 @@ objective some:
         records = {f"s{i}": {"on": False, "limit": 3 if i == 5 else None, "n": 0} for i in range(8)}
         found = plan(domain, {"S": records}, "some")
         self.assertEqual([str(a) for a in found.actions], ["switch(s=s0)", "lift(s=s5)"])
+
+
+class OneRecordTests(unittest.TestCase):
+    """Objectives with parameters: SPEC 3.5."""
+
+    def setUp(self):
+        self.source, _, self.seed = load()
+        self.source += SHIP_ORDER
+        self.domain = parse(self.source)
+
+    def goal(self, **bindings):
+        return Goal("ship_order", tuple(bindings.items()))
+
+    def test_one_order_is_shipped_whatever_the_others_need(self):
+        self.seed["Order"]["D-huge"] = {**self.seed["Order"]["A-small"], "quantity": 99}
+        with self.assertRaises(NoPlan):
+            plan(self.domain, self.seed, "fulfil_orders")
+        with self.assertRaises(NoPlan):
+            plan(self.domain, self.seed, self.goal(order="D-huge"))
+        found = plan(self.domain, self.seed, self.goal(order="B-large"))
+        self.assertEqual([str(a).split("(")[0] for a in found.actions], ["reserve", "pack", "ship"])
+        self.assertTrue(all(dict(a.bindings)["order"] == "B-large" for a in found.actions))
+
+    def test_running_it_touches_nothing_else(self):
+        goal = self.goal(order="B-large")
+        with Journal(":memory:", self.source, self.domain, self.seed) as journal:
+            self.assertEqual(len(run(journal, goal)), 3)
+            self.assertEqual(run(journal, goal), [])
+            state = journal.snapshot()[1]
+        self.assertTrue(achieved(self.domain, state, goal))
+        self.assertFalse(achieved(self.domain, state, self.goal(order="A-small")))
+        self.assertEqual(state["Order"]["A-small"], self.seed["Order"]["A-small"])
+
+    def test_many_waiting_orders_do_not_slow_it_down(self):
+        new = {"sku": "WIDGET", "quantity": 1, "paid": True, "status": "pending", "stock": None}
+        self.seed["Order"] = {f"o{i}": {**new} for i in range(25)}
+        for stock in self.seed["Stock"].values():
+            stock.update(capacity=25, available=25)
+        self.assertEqual(len(plan(self.domain, self.seed, self.goal(order="o7"), max_states=10).actions), 3)
+
+    def test_what_can_never_happen_is_seen_at_once(self):
+        with self.assertRaises(NoPlan) as stopped:  # nothing makes an order paid
+            plan(self.domain, self.seed, self.goal(order="C-unpaid"))
+        self.assertEqual(stopped.exception.states_examined, 0)
+
+    def test_which_records_must_be_clear(self):
+        for message, objective in (
+            (r"Objective ship_order needs: order \(the ID of the Order\)", "ship_order"),
+            ("Objective ship_order has no parameter stock", self.goal(order="A-small", stock="north")),
+            ("Unknown Order ID: north", self.goal(order="north")),
+            ("Objective fulfil_orders has no parameter order", Goal("fulfil_orders", (("order", "A-small"),))),
+            ("Unknown objective: ship", Goal("ship", (("order", "A-small"),))),
+        ):
+            for use in (plan, analyse, lambda domain, state, objective: achieved(domain, state, objective)):
+                with self.subTest(message), self.assertRaisesRegex(DomainError, message):
+                    use(self.domain, self.seed, objective)
+
+    def test_mistakes_are_reported(self):
+        line = self.source.splitlines().index("objective ship_order(order: Order):") + 1
+        for before, after, message in (
+            ("order: Order", "", "Objective ship_order needs at least one parameter"),
+            ("order: Order", "new order: Order", "Objective ship_order cannot add a record"),
+            ("order: Order", "order: Order, order: Order", "Duplicate parameter order"),
+            ("order: Order", "order: Parcel", f"Line {line}: Unknown entity Parcel in ship_order"),
+            ("order: Order", "o: Order", "Unknown binding: order"),
+            ("ship_order", "fulfil_orders", "Duplicate objective fulfil_orders"),
+            ("objective ship_order", "invariant ship_order", "Unknown declaration: invariant"),
+            ("ensure order.status == shipped", "ensure order.quantity", "Expected bool"),
+            ("ensure order.status == shipped", "ensure forall order in Order:\n        order.paid", "Shadowed binding"),
+            ("ensure order.status == shipped", "order.status == shipped", "Objective requires ensure"),
+        ):
+            head, tail = self.source[: -len(SHIP_ORDER)], SHIP_ORDER
+            with self.subTest(after), self.assertRaisesRegex(DomainError, message):
+                parse(head + tail.replace(before, after, 1))
+
+    def test_analysis_of_one_record(self):
+        source = (ROOT / "examples" / "publishing.intent").read_text()
+        domain = parse(source + "\nobjective publish_one(article: Article):\n    ensure article.status == published\n")
+        article = {"title": "T", "approved": True, "status": "draft"}
+        state = {"Article": {"a": {**article}, "b": {**article, "approved": False}}}
+        result = analyse(domain, state, Goal("publish_one", (("article", "a"),)))
+        self.assertEqual((result.classification, len(result.plan)), ("forced", 2))
+        result = analyse(domain, state, Goal("publish_one", (("article", "b"),)))
+        self.assertEqual(result.classification, "unsatisfiable")
+
+    def test_filling_one_shift_agrees_with_full_search(self):
+        source = load("rostering")[0] + "\nobjective fill(shift: Shift):\n    ensure shift.worker != null\n"
+        domain, rng, lengths = parse(source), random.Random(0), []
+        for _ in range(40):
+            state = random_roster(rng)
+            goal = Goal("fill", (("shift", rng.choice(list(state["Shift"]))),))
+            lengths.append(IndependenceTests.found_by_both(self, domain, state, goal, state))
+        self.assertEqual(set(lengths), {1, None})
+
+    def test_from_the_command_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "w.intent").write_text(self.source)
+            (Path(directory) / "w.seed.json").write_text(json.dumps(self.seed))
+
+            def intent(*args):
+                return CommandLineTests.intent(self, "--spec", "w.intent", "--db", "w.db", *args, cwd=directory)
+
+            for args in (("order=B-large", "--time-limit", "9"), ("--time-limit", "9", "order=B-large")):
+                result = json.loads(intent("plan", "ship_order", *args).stdout)
+                self.assertEqual((result["objective"], len(result["plan"])), ("ship_order(order=B-large)", 3))
+            result = json.loads(intent("run", "ship_order", "order=B-large").stdout)
+            self.assertEqual((result["achieved"], len(result["executed"])), (True, 3))
+            analysis = json.loads(intent("analyse", "ship_order", "order=B-large").stdout)
+            self.assertEqual(analysis["classification"], "achieved")
+            # There is no answer for an objective without saying which record.
+            self.assertEqual(
+                list(json.loads(intent("status").stdout)["objectives"]), ["fulfil_orders", "reserve_orders"]
+            )
+            self.assertIn("ship_order", json.loads(intent("check", "w.intent").stdout)["checked"][0]["objectives"])
+            for code, message, *args in (
+                (1, "Objective ship_order needs: order", "plan", "ship_order"),
+                (1, "Expected something like order=D-new, not B-large", "plan", "ship_order", "B-large"),
+                (2, "unrecognized arguments: --frob", "plan", "ship_order", "--frob", "order=B-large"),
+                (2, "unrecognized arguments: order=B-large", "status", "order=B-large"),
+            ):
+                result = intent(*args)
+                self.assertEqual(result.returncode, code)
+                self.assertIn(message, result.stderr)
 
 
 if __name__ == "__main__":

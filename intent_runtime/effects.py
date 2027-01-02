@@ -22,6 +22,7 @@ from .runtime import (
     Action,
     Attempt,
     Journal,
+    Objective,
     Outcome,
     StepFailed,
     StepOpen,
@@ -114,7 +115,9 @@ AFTER_YOU = 1.0  # seconds that a run lets inputs go first, after each step
 LOOK_AGAIN = 0.02  # seconds between tries to get a lock
 
 
-def run_with_handlers(journal: Journal, objective: str, handlers: Mapping[str, Handler], **options) -> list[Action]:
+def run_with_handlers(
+    journal: Journal, objective: Objective, handlers: Mapping[str, Handler], **options
+) -> list[Action]:
     """Like run, but does each action for real. Returns the actions committed, including one left open by an
     earlier run that turned out to be done. Raises Blocked or Unsettled if it cannot go on."""
     capabilities = set(journal.domain.capabilities)

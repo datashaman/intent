@@ -7,6 +7,7 @@ import copy
 import hashlib
 import itertools
 import json
+import math
 import sqlite3
 import uuid
 from collections import deque
@@ -48,6 +49,21 @@ class Action:
 
     def __str__(self) -> str:
         return self.capability + "(" + ", ".join(f"{k}={v}" for k, v in self.bindings) + ")"
+
+
+@dataclass(frozen=True)
+class Goal:
+    """An objective with parameters, such as ship_order, for one choice of records. Objectives without parameters
+    are just given by name."""
+
+    name: str
+    bindings: tuple[tuple[str, str], ...]
+
+    def __str__(self) -> str:
+        return self.name + "(" + ", ".join(f"{k}={v}" for k, v in self.bindings) + ")"
+
+
+Objective = str | Goal
 
 
 @dataclass(frozen=True)
@@ -229,7 +245,7 @@ def given_values(domain: Domain, source: Input, bindings: Mapping[str, str], giv
         f"{alias} (the ID of the {entity})" for alias, entity in source.parameters.items() if not bindings.get(alias)
     ]
     missing += [f"{n} ({describe(t)})" for n, t in fields.items() if given.get(n) is None and not t.nullable]
-    require(not missing, f"{source.name} also needs: {', '.join(missing)}")
+    require(not missing, f"{source.name} needs: {', '.join(missing)}")
     for name, spec in fields.items():
         value = given.get(name)
         require(value is None or has_type(spec, value), f"{name} must be {describe(spec)}, not {value!r}")
@@ -279,9 +295,23 @@ def returned_values(domain: Domain, action: Action, given: Any) -> Values:
     return {target: given[target] for target in fields}
 
 
-def achieved(domain: Domain, state: State, objective: str) -> bool:
-    require(objective in domain.objectives, f"Unknown objective: {objective}")
-    return boolean(evaluate(domain.objectives[objective], domain, state))
+def condition(domain: Domain, state: State, objective: Objective) -> tuple[ast.expr, Scope]:
+    """What has to hold, and the records that its parameters stand for."""
+    name, bindings = (objective.name, objective.bindings) if isinstance(objective, Goal) else (objective, ())
+    require(name in domain.objectives, f"Unknown objective: {name}")
+    parameters, given = domain.objective_parameters.get(name, {}), dict(bindings)
+    for alias in given:
+        require(alias in parameters, f"Objective {name} has no parameter {alias}")
+    missing = [f"{alias} (the ID of the {entity})" for alias, entity in parameters.items() if alias not in given]
+    require(not missing, f"Objective {name} needs: {', '.join(missing)}")
+    for alias, entity in parameters.items():
+        require(given[alias] in state[entity], f"Unknown {entity} ID: {given[alias]}")
+    return domain.objectives[name], {alias: (entity, given[alias]) for alias, entity in parameters.items()}
+
+
+def achieved(domain: Domain, state: State, objective: Objective) -> bool:
+    node, scope = condition(domain, state, objective)
+    return boolean(evaluate(node, domain, state, scope))
 
 
 def evaluations(domain: Domain, state: State) -> dict[str, bool]:
@@ -314,7 +344,7 @@ def goal_fills(node: ast.expr) -> set[Fill] | None:
     return None
 
 
-def fill_order(domain: Domain, objective: str) -> dict[Fill, list[tuple[str, str]]] | None:
+def fill_order(domain: Domain, objective: Objective) -> dict[Fill, list[tuple[str, str]]] | None:
     """If the objective and every capability form a *fill domain*, return, for each goal field, the
     capabilities that fill it and the parameter they fill it through. Otherwise None.
 
@@ -323,7 +353,7 @@ def fill_order(domain: Domain, objective: str) -> dict[Fill, list[tuple[str, str
     ``requires p.f == null``. Fields then go from null to a value exactly once, so every plan from a state
     has the same length (the number of goal fields still null), and any plan the planner finds is shortest.
     """
-    fills = goal_fills(domain.objectives[objective])
+    fills = goal_fills(domain.objectives[objective.name if isinstance(objective, Goal) else objective])
     if not fills:
         return None
     fillers: dict[Fill, list[tuple[str, str]]] = {fill: [] for fill in fills}
@@ -367,7 +397,7 @@ SOLVERS = ("builtin", "clingo")
 def plan(
     domain: Domain,
     start: State,
-    objective: str,
+    objective: Objective,
     max_states: int = 10000,
     reduce: bool = True,
     solver: str = "builtin",
@@ -387,8 +417,8 @@ def plan(
     - ``full``, only with ``reduce=False``: breadth-first over every legal action.
     """
     require(max_states > 0, "Search limit must be positive")
-    require(objective in domain.objectives, f"Unknown objective: {objective}")
     validate_state(domain, start)
+    condition(domain, start, objective)  # reports an unknown objective or record
     require(solver in SOLVERS, f"Unknown solver: {solver}")
     require(time_limit > 0, "Time limit must be positive")
     examined = 0
@@ -422,16 +452,18 @@ def plan(
             return replace(found, method="fill-order")
         except NoPlan as exc:
             examined = exc.states_examined
-    independence = Independence(domain, start, objective, allowed(actions(domain, start)))
+    independence = Independence(domain, start, *condition(domain, start, objective), allowed(actions(domain, start)))
 
     def independent(state: State):
         return independence.successors(state, lambda action: attempt(state, action))
 
-    found = search(domain, start, objective, max_states, independent)
+    # Knowing how far it is helps if one thing has to be done. With more of them, it says little and costs time.
+    distance = independence.distance if independence.unmet(start) == 1 else None
+    found = search(domain, start, objective, max_states, independent, distance=distance)
     return replace(found, states_examined=examined + found.states_examined, method="independence")
 
 
-def solve_fills(domain: Domain, start: State, objective: str, fillers, time_limit: float) -> Plan | None:
+def solve_fills(domain: Domain, start: State, objective: Objective, fillers, time_limit: float) -> Plan | None:
     """Plan a fill domain with clingo. None means it could not settle the matter, so search instead.
 
     The plan is replayed here, so a wrong translation cannot produce an illegal one. NoPlan is different:
@@ -466,29 +498,56 @@ def solve_fills(domain: Domain, start: State, objective: str, fillers, time_limi
     return Plan(tuple(steps), 0, method="clingo") if achieved(domain, state, objective) else None
 
 
-def search(domain: Domain, start: State, objective: str, max_states: int, successors, depth_first=False) -> Plan:
+def search(
+    domain: Domain,
+    start: State,
+    objective: Objective,
+    max_states: int,
+    successors,
+    depth_first: bool = False,
+    distance: Callable[[State], int | None] | None = None,
+) -> Plan:
     """Graph search from ``start``; ``successors`` gives the legal (action, next state) pairs to try.
-    Breadth-first finds a shortest plan in any domain. Depth-first is used
-    only where every plan has the same length (fill domains), so the first plan it finds is also shortest;
-    it explores successors in the given order, so the result is deterministic."""
-    frontier = deque([(start, ())])
-    visited = {canonical(start)}
-    examined = 0
-    while frontier:
+
+    Finds a shortest plan in any domain: states are examined in order of their steps so far plus ``distance``,
+    which says how many more are needed at least (None: there is no way). Without it, that is breadth-first.
+    Depth-first is used only where every plan has the same length (fill domains), so the first plan it finds is
+    also shortest; it explores successors in the given order, so the result is deterministic."""
+    key = canonical(start)
+    frontiers = {0: deque([(start, key, (), False)])}  # by the least total number of steps known so far
+    fewest = {key: 0}  # steps to each state that was seen
+    examined = total = 0
+    while frontiers:
+        if total not in frontiers:
+            total = min(frontiers)
+        frontier = frontiers[total]
+        state, key, path, measured = frontier.pop() if depth_first else frontier.popleft()
+        if not frontier:
+            del frontiers[total]
+        if len(path) > fewest[key]:
+            continue  # a shorter way was found since
+        if distance and not measured:
+            needed = distance(state)
+            if needed is None:
+                continue
+            if len(path) + needed > total:
+                frontiers.setdefault(len(path) + needed, deque()).append((state, key, path, True))
+                continue
         if examined >= max_states:
             raise SearchLimit(f"Search stopped at {max_states} examined states")
-        state, path = frontier.pop() if depth_first else frontier.popleft()
         examined += 1
         if achieved(domain, state, objective):
             return Plan(path, examined)
         children = []
         for action, successor in successors(state):
             key = canonical(successor)
-            if key not in visited:
-                visited.add(key)
-                children.append((successor, path + (action,)))
+            if len(path) + 1 < fewest.get(key, math.inf):
+                fewest[key] = len(path) + 1
+                children.append((successor, key, path + (action,), False))
         # A stack pops last-in first, so push in reverse to explore the first successor first.
-        frontier.extend(reversed(children) if depth_first else children)
+        if children:
+            least = total if depth_first else max(total, len(path) + 1)
+            frontiers.setdefault(least, deque()).extend(reversed(children) if depth_first else children)
     error = NoPlan(f"No legal plan after examining {examined} states")
     error.states_examined = examined
     raise error
@@ -513,7 +572,7 @@ class DeadEnd:
 
 @dataclass(frozen=True)
 class Analysis:
-    objective: str
+    objective: Objective
     classification: str
     states: int  # reachable states explored (exploration stops at states that meet the objective)
     live_states: int  # reachable states from which the objective can still be reached
@@ -526,11 +585,11 @@ class Analysis:
         return CLASSIFICATIONS[self.classification]
 
 
-def analyse(domain: Domain, start: State, objective: str, max_states: int = 10000) -> Analysis:
+def analyse(domain: Domain, start: State, objective: Objective, max_states: int = 10000) -> Analysis:
     """Explore the whole reachable state graph and classify how much the objective needs planning."""
     require(max_states > 0, "Search limit must be positive")
-    require(objective in domain.objectives, f"Unknown objective: {objective}")
     validate_state(domain, start)
+    condition(domain, start, objective)  # reports an unknown objective or record
     # Breadth-first, in the same order as plan(), so the first goal found gives the same plan.
     states, goal = [start], []
     parent: list[tuple[int, Action] | None] = [None]
@@ -906,7 +965,7 @@ class Journal:
 
 def run(
     journal: Journal,
-    objective: str,
+    objective: Objective,
     max_states: int = 10000,
     max_conflicts: float = 3,
     solver: str = "builtin",

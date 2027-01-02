@@ -12,7 +12,7 @@ Take a shortest plan and the first of its actions, x, that is in T. By rule 3 x 
 earlier action would be in T. By rule 2 x does not interfere with the actions before it, so it can be moved
 to the front without changing the legality of any step, or the result. So trying only T loses nothing.
 
-Actions that can never happen are left out from the start (see ``possible``). Otherwise every finished record
+Actions that can never happen are left out from the start (see Reach). Otherwise every finished record
 slows the search down: to rule 3, undoing old work would look like a way to make such an action legal.
 """
 
@@ -23,12 +23,79 @@ import copy
 import itertools
 import math
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any
 
 from .language import Domain, DomainError, Scope, State, binder, boolean, evaluate, facts
 
 Variable = tuple[str, str, str]  # (entity, record ID, field)
 COMBINATIONS = 64  # of field values to try, before assuming that a precondition can hold
+
+
+ANYTHING = object()  # instead of a value: the field could get any value
+
+
+@dataclass(frozen=True, eq=False)
+class Step:
+    """An action, with what never changes about it during a search."""
+
+    action: Any
+    scope: Scope
+    requires: list[tuple[ast.expr, set[Variable]]]  # each precondition, and the changeable fields it reads
+    sets: dict[Variable, Any]  # the value it gives each field, or ANYTHING if that depends on the state
+
+
+class Reach:
+    """Which values each field could get from a state, if every possible action were done at once, again and
+    again. Each field is looked at by itself and the invariants are ignored, so this may include values that a
+    field never gets, but never misses one that it could."""
+
+    def __init__(self, domain: Domain, state: State):
+        self.domain, self.state = domain, state
+        self.values: dict[Variable, list[Any] | None] = {}  # only what may have changed; None: ANYTHING
+        self.trial = copy.deepcopy(state)  # to try combinations of values in
+
+    def now(self, variable: Variable) -> Any:
+        entity, record, name = variable
+        return self.state[entity][record][name]
+
+    def can_hold(self, node: ast.expr, scope: Scope, used: set[Variable]) -> bool:
+        """False if ``node`` is false for every combination of the values that its fields can have."""
+        variables = sorted(used)
+        choices = [self.values.get(variable, [self.now(variable)]) for variable in variables]
+        if None in choices or math.prod(map(len, choices)) > COMBINATIONS:
+            return True
+        try:
+            for combination in itertools.product(*choices):
+                # What earlier calls left in trial does not matter: this sets every field that is read.
+                for (entity, record, name), value in zip(variables, combination, strict=True):
+                    self.trial[entity][record][name] = value
+                if boolean(evaluate(node, self.domain, self.trial, scope)):
+                    return True
+            return False
+        except DomainError:  # a null that an earlier precondition guards against, in some other combination
+            return True
+
+    def rounds(self, steps: Iterable[Step]) -> Iterator[list[Step]]:
+        """Do all possible steps at once, and yield them, until there are no more. The first round is empty."""
+        found: list[Step] = []
+        waiting = list(steps)
+        while True:
+            yield found
+            # In source order, because a precondition may rely on a null guard in an earlier one.
+            found = [step for step in waiting if all(self.can_hold(n, step.scope, used) for n, used in step.requires)]
+            if not found:
+                return
+            done = set(map(id, found))
+            waiting = [step for step in waiting if id(step) not in done]
+            for step in found:
+                for variable, value in step.sets.items():
+                    known = self.values.setdefault(variable, [self.now(variable)])
+                    if value is ANYTHING:
+                        self.values[variable] = None
+                    elif known is not None and value not in known:
+                        known.append(value)
 
 
 def members(mask: int) -> Iterator[int]:
@@ -46,23 +113,20 @@ class Independence:
     is computed once per search. ``actions`` are (capability, bindings) pairs for every possible binding.
     """
 
-    def __init__(self, domain: Domain, state: State, objective: str, actions: Iterable[Any]):
+    def __init__(self, domain: Domain, state: State, objective: ast.expr, scope: Scope, actions: Iterable[Any]):
         self.domain, self.state = domain, state
         self.changeable = {
             (cap.parameters[alias], name)
             for cap in domain.capabilities.values()
             for alias, name in (effect.target.split(".") for effect in cap.effects)
         }
-        self.actions: list[Any] = []
-        self.scopes: list[Scope] = []
-        self.writes: list[set[Variable]] = []
-        for action, scope, targets in self.possible(actions):
-            self.actions.append(action)
-            self.scopes.append(scope)
-            self.writes.append(set(targets))
-        self.goals = [
-            (node, scope, self.reads(node, scope)) for node, scope in self.parts(domain.objectives[objective])
-        ]
+        steps = [step for action in actions if (step := self.step(action)) is not None]
+        possible = {id(step) for found in Reach(domain, state).rounds(steps) for step in found}
+        self.steps = [step for step in steps if id(step) in possible]
+        self.actions = [step.action for step in self.steps]
+        self.scopes = [step.scope for step in self.steps]
+        self.writes = [set(step.sets) for step in self.steps]
+        self.goals = [(node, inner, self.reads(node, inner)) for node, inner in self.parts(objective, scope)]
         self.index()
 
     def index(self) -> None:
@@ -96,67 +160,34 @@ class Independence:
             for i in range(len(self.actions))
         ]
 
-    def possible(self, actions: Iterable[Any]) -> list[tuple[Any, Scope, list[Variable]]]:
-        """The actions that might happen, with their scopes and the variables they write.
+    def step(self, action: Any) -> Step | None:
+        """None if the action can never happen, because it would write a field twice."""
+        cap = self.domain.capabilities[action.capability]
+        scope = {alias: (cap.parameters[alias], record) for alias, record in action.bindings}
+        sets: dict[Variable, Any] = {}
+        for effect in cap.effects:
+            alias, name = effect.target.split(".")
+            variable = (*scope[alias], name)
+            if variable in sets:
+                return None
+            sets[variable] = ANYTHING
+            if effect.operator == "=" and not self.reads(effect.expression, scope):
+                # An error means a null, so the precondition that guards against it never holds.
+                with suppress(DomainError):
+                    sets[variable] = evaluate(effect.expression, self.domain, self.state, scope)
+        return Step(action, scope, [(node, self.reads(node, scope)) for node in cap.requires], sets)
 
-        Starts with the values that fields have now, and adds what the possible actions set, until nothing
-        changes. Each field is looked at by itself, so this can keep an action that never happens, but never
-        drops one that could."""
-        found, waiting = {}, []
-        for i, action in enumerate(actions):
-            cap = self.domain.capabilities[action.capability]
-            scope = {alias: (cap.parameters[alias], record) for alias, record in action.bindings}
-            targets = [(*scope[alias], name) for alias, name in (e.target.split(".") for e in cap.effects)]
-            if len(set(targets)) == len(targets):
-                waiting.append((i, action, scope, targets, [(node, self.reads(node, scope)) for node in cap.requires]))
-        values: dict[Variable, list[Any] | None] = {}  # only what differs from now; None: it could be anything
-        trial = copy.deepcopy(self.state)
-        growing = True
-        while growing:
-            growing, still_waiting = False, []
-            for candidate in waiting:
-                i, action, scope, targets, requires = candidate
-                # In source order, because a precondition may rely on a null guard in an earlier one.
-                if not all(self.can_hold(node, scope, used, values, trial) for node, used in requires):
-                    still_waiting.append(candidate)
-                    continue
-                found[i] = (action, scope, targets)
-                growing = True
-                for target, effect in zip(targets, self.domain.capabilities[action.capability].effects, strict=True):
-                    known = values.setdefault(target, [self.value(target)])
-                    if effect.operator != "=" or self.reads(effect.expression, scope):
-                        values[target] = None
-                    elif known is not None:
-                        try:
-                            value = evaluate(effect.expression, self.domain, self.state, scope)
-                        except DomainError:  # a null: can_hold only assumed that the guard against it holds
-                            continue
-                        if value not in known:
-                            known.append(value)
-            waiting = still_waiting
-        return [found[i] for i in sorted(found)]
+    def unmet(self, state: State) -> int:
+        """How many parts of the objective do not hold."""
+        return sum(not boolean(evaluate(node, self.domain, state, scope)) for node, scope, _ in self.goals)
 
-    def value(self, variable: Variable) -> Any:
-        entity, record, name = variable
-        return self.state[entity][record][name]
-
-    def can_hold(self, node: ast.expr, scope: Scope, used: set[Variable], values, trial: State) -> bool:
-        """False if ``node`` is false for every combination of the values its fields can have. ``trial`` is a
-        copy of the state to try them in. What earlier calls left there doesn't matter: this sets every field
-        that ``node`` reads and that can change."""
-        variables = sorted(used)
-        choices = [values.get(variable, [self.value(variable)]) for variable in variables]
-        if None in choices or math.prod(map(len, choices)) > COMBINATIONS:
-            return True
-        try:
-            for combination in itertools.product(*choices):
-                for (entity, record, name), value in zip(variables, combination, strict=True):
-                    trial[entity][record][name] = value
-                if boolean(evaluate(node, self.domain, trial, scope)):
-                    return True
-            return False
-        except DomainError:  # a null that an earlier precondition guards against, in some other combination
-            return True
+    def distance(self, state: State) -> int | None:
+        """At least this many steps are needed from ``state`` to the objective. None: it can't be reached."""
+        reach = Reach(self.domain, state)
+        for rounds, _ in enumerate(reach.rounds(self.steps)):
+            if all(reach.can_hold(*goal) for goal in self.goals):
+                return rounds
+        return None
 
     def parts(self, node: ast.expr, scope: Scope | None = None) -> Iterator[tuple[ast.expr, Scope]]:
         """Split a predicate into parts that must all hold: one per record for ``forall``, one per operand

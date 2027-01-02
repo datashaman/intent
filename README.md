@@ -54,6 +54,7 @@ Without installing anything, `python3 -m intent_runtime` does the same as `inten
 |---|---|
 | `intent plan OBJECTIVE` | Show the steps without doing them |
 | `intent run OBJECTIVE` | Record each step as done. With `--handlers FILE`, really do it ([example](examples/README.md#doing-real-work)) |
+| `intent run OBJECTIVE order=ID` | The same for one record, if [the objective is about one](SPEC.md#35-invariant-objective-evaluation). Also works for `plan` and `analyse` |
 | `intent analyse OBJECTIVE` | Say whether the objective needs planning at all, or is really a script |
 | `intent input NAME ...` | Report something from outside, such as a new order, if the spec has an [`input`](SPEC.md#38-input) for it. During a run, it waits for the current step |
 | `intent status` | Show the current state, and which objectives hold |
@@ -83,7 +84,7 @@ These options go before the command:
 | [docs/design-combined-arguments.md](docs/design-combined-arguments.md) | Why MCP tools without a reference number can still be checked |
 | [docs/design-mcp-web.md](docs/design-mcp-web.md) | Why MCP servers on the web need more care than ones on your computer |
 | [docs/design-intent-as-mcp-server.md](docs/design-intent-as-mcp-server.md) | How an assistant could use Intent (not built yet) |
-| [docs/design-adding-records.md](docs/design-adding-records.md) | How new records come in while Intent is in use (all but the last stage is built) |
+| [docs/design-adding-records.md](docs/design-adding-records.md) | How new records come in while Intent is in use |
 
 ## Limits
 

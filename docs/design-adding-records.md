@@ -1,6 +1,6 @@
 # Design: adding records to a running database
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. All but the last are built; SPEC [§9.1.3](../SPEC.md#913-independent-actions), [§3.8](../SPEC.md#38-input) and [§9.2.1](../SPEC.md#921-inputs) describe them exactly.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. All four are built; SPEC [§9.1.3](../SPEC.md#913-independent-actions), [§3.8](../SPEC.md#38-input), [§9.2.1](../SPEC.md#921-inputs) and [§3.5](../SPEC.md#35-invariant-objective-evaluation) describe them exactly. The examples don't use them yet.
 
 This would solve the biggest limit of [Intent as an MCP server](design-intent-as-mcp-server.md): "ship this new order" is impossible, because every order comes from the seed file.
 
@@ -117,7 +117,7 @@ objective ship_order(order: Order):
 intent run ship_order order=D-new
 ```
 
-I tried this by rewriting the objective by hand. The planner needed no changes, and found the plan for one order next to an impossible one.
+I tried this by rewriting the objective by hand. The planner needed no changes, and found the plan for one order next to an impossible one. (When building it, it did turn out to need one: with 30 orders waiting, shipping one took over 50 seconds. Now it takes 0.2.)
 
 It has a price. That one order may take the stock that another needs, and Intent doesn't warn about that. The person who asks for it decides who goes first.
 
