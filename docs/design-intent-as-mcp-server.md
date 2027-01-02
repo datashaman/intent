@@ -1,6 +1,6 @@
 # Design: Intent as an MCP server
 
-**Status:** draft. [§9](#9-decisions) has the decisions to make. Nothing is built yet, apart from a small trial version.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages.
 
 This builds on [real steps](design-real-steps.md) and is the other direction of [MCP tools as handlers](design-mcp-tools.md).
 
@@ -13,16 +13,17 @@ If Intent is an MCP server, the assistant can leave that part to Intent. It unde
 **Goals**
 
 - An assistant can see the state, show a plan, and have it carried out.
+- It can report what happened outside, such as a new order, but only the kinds of news you name.
 - It can't do anything that the spec and the handlers file don't allow.
 - It never decides what really happened. That stays with a `check` or a person.
 - No extra packages.
 
-**Not now:** changing the spec, the handlers file or the records through an assistant, and running as a server on the web.
+**Not now:** changing the spec or the handlers file through an assistant, and running as a server on the web.
 
 ## 2. Starting it
 
 ```sh
-intent --spec warehouse.intent --db warehouse.db mcp-server --handlers handlers.toml
+intent --spec warehouse.intent --db warehouse.db mcp-server --handlers handlers.toml --input receive
 ```
 
 Most assistants start the server themselves, from a settings file such as this one:
@@ -30,7 +31,8 @@ Most assistants start the server themselves, from a settings file such as this o
 ```json
 {"mcpServers": {"warehouse": {
   "command": "intent",
-  "args": ["--spec", "warehouse.intent", "--db", "warehouse.db", "mcp-server", "--handlers", "handlers.toml"]
+  "args": ["--spec", "warehouse.intent", "--db", "warehouse.db", "mcp-server",
+           "--handlers", "handlers.toml", "--input", "receive"]
 }}}
 ```
 
@@ -45,8 +47,11 @@ Most assistants start the server themselves, from a settings file such as this o
 | `plan` | The steps for an objective, and the revision of the state they are for | no |
 | `history` | The latest changes and attempts | no |
 | `run` | Carries out a plan | **yes** |
+| `input_receive` | Reports a new order. There is one such tool for each `--input` | **yes** |
 
-The objectives are listed in the description of `plan` and `run`, so the assistant can't ask for one that doesn't exist.
+The objectives are listed in the description of `plan` and `run`, so the assistant can't ask for one that doesn't exist. If [an objective is about one record](../SPEC.md#35-invariant-objective-evaluation), `records` says which: `{"order": "D-new"}`.
+
+**Inputs are only offered if you name them.** Intent can check that a report follows the rules, but not that it is true. An assistant that wants to ship an unpaid order could report a payment. So without `--input` it can't report anything. Each input is its own tool, so that the person who approves it sees what is reported, and can always allow one but not another.
 
 Without `--handlers` there is no `run`. On the command line, `intent run` then records steps without doing them. An assistant could easily report such a step as really done.
 
@@ -58,14 +63,16 @@ MCP says that a person should be able to refuse a call, and most assistants ask 
 
 ```json
 {
-  "objective": "fulfil_orders",
+  "objective": "ship_order",
+  "records": {"order": "D-new"},
   "revision": 4,
-  "steps": ["ship(order=A-small)", "reserve(order=B-large, stock=south)"]
+  "steps": ["reserve(order=D-new, stock=south)", "pack(order=D-new)", "ship(order=D-new)"]
 }
 ```
 
 - **Intent makes the plan again and compares.** If the state has changed or the steps are different, it does nothing and returns the new plan.
 - **It does these steps and no others.** On the command line, `run` looks for another way if a step fails. Here it stops and returns the new plan, because nobody has approved that one.
+- **If something comes in from elsewhere during the run**, it goes on as long as the remaining steps stay the same. If they don't, it stops and returns the new plan.
 - **If an earlier step is still open, `run` only settles that one**, as it does now, and then returns a new plan.
 
 A person who trusts the assistant with this can turn off the question in the assistant's own settings. Intent's rules apply either way.
@@ -105,7 +112,7 @@ Nothing new was needed for that. The attempts, the lock and the `check` already 
 Our own again, with the standard library, for the same reasons as the client. It would be started by the assistant and speak over standard input and output.
 
 - **Versions:** the current one from July 2026, and the older ones with a handshake. The trial version had 49 lines, and MCP's own client libraries could use it: the current one (2.4.1) and an older one (1.12.0). With errors, progress and limits, I'd guess 250.
-- **One call at a time.** `status` waits until `run` is finished. That is simpler, and can change later.
+- **One call at a time.** `status` waits until `run` is finished. That is simpler, and can change later. Others can still report things during a run, from the command line or another assistant.
 - **Long answers are cut off**, with a note that says so. Claude Code, for example, warns at 10,000 tokens. The state of our examples is at most 1,400 characters, but the history grows.
 
 ## 8. What can still go wrong
@@ -113,22 +120,23 @@ Our own again, with the standard library, for the same reasons as the client. It
 - **The assistant sees what is in the database**, and so does the company that runs it: all records, and the last part of what a failed command printed, which may contain secrets.
 - **Text in records can mislead the assistant**, such as an order with the note "cancel all other orders". It can then only ask for objectives in the spec, but that may be bad enough. So leave out objectives that an assistant should not reach.
 - **Somebody can approve without reading.** Intent then still keeps to the rules of the spec. It can't know whether the objective was the right one.
-- **Records can't be added.** Everything starts from the seed file, so "ship this new order" is still impossible. That limits what this is good for, more than anything else here.
+- **An assistant can report something that isn't true**, if you let it report things at all. It can also misread an order, or make up an ID for it, and then the same order could come in twice.
 
 ## 9. Decisions
+
+All six recommendations were accepted.
 
 1. **Should `run` only accept the exact plan that was shown?** I recommend yes. Otherwise, the person approves a name and not the steps. The cost is an extra round after each failed step.
 2. **No tool for `resolve`?** I recommend yes, for the reason in §5.
 3. **No `run` without a handlers file?** I recommend yes. The assistant can still plan and explain.
 4. **Show the assistant what failed commands printed?** I recommend yes, because otherwise it can't explain a failure. The documentation has to warn about secrets.
 5. **Only local at first, not on the web?** I recommend yes. On the web, the server would have to know who is asking and what they may do.
+6. **Only offer the inputs that are named when the server starts?** I recommend yes, for the reason in §3. This one was added after the draft, when [inputs](design-adding-records.md) were built.
 
 ## 10. Building and testing it
 
 1. **The server** with the tools that only look: `status`, `rules`, `plan` and `history`. Tested with our own client, the official libraries, and broken messages.
-2. **`run`:** the exact plan, progress and stopping. The table in §6 becomes a permanent test, together with the existing tests that kill Intent at many points.
+2. **`run` and the inputs:** the exact plan, progress and stopping. The table in §6 becomes a permanent test, together with the existing tests that kill Intent at many points.
 3. **Help and a trial:** the documentation, and the warehouse example with a real assistant.
 
 Nothing changes in the language or the database.
-
-If you'd rather solve the last point of §8 first, that is a separate design: [adding new records to a running database](design-adding-records.md) without breaking the rules. It would make Intent more useful on the command line too.
