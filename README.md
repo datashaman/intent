@@ -81,6 +81,7 @@ These options go before the command:
 | [docs/design-mcp-tools.md](docs/design-mcp-tools.md) | Why steps that call MCP tools work the way they do |
 | [docs/design-combined-arguments.md](docs/design-combined-arguments.md) | Why MCP tools without a reference number can still be checked |
 | [docs/design-mcp-web.md](docs/design-mcp-web.md) | Why MCP servers on the web need more care than ones on your computer |
+| [docs/design-intent-as-mcp-server.md](docs/design-intent-as-mcp-server.md) | How an assistant could use Intent (not built yet) |
 
 ## Limits
 
