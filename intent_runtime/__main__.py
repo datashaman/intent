@@ -115,6 +115,7 @@ def check(specs: list[Path], seed: Path | None) -> int:
                     "entities": list(domain.entities),
                     "capabilities": list(domain.capabilities),
                     "inputs": list(domain.inputs),
+                    "cleanups": list(domain.cleanups),
                     "invariants": list(domain.invariants),
                     "objectives": list(domain.objectives),
                     "evaluations": list(domain.evaluations),
@@ -194,6 +195,11 @@ def main() -> int:
         metavar="S",
         help="seconds to wait for a real step that is going on (default: until it is finished)",
     )
+    cleanup_cmd = sub.add_parser("cleanup", help="remove old records, as far as the spec allows it")
+    cleanup_cmd.add_argument(
+        "--unchanged-for", type=int, required=True, metavar="DAYS", help="only what has not changed for this many days"
+    )
+    cleanup_cmd.add_argument("--dry-run", action="store_true", help="only say what would be removed")
     sub.add_parser("status")
     sub.add_parser("events")
     sub.add_parser("attempts", help="list real steps, including one whose outcome is not known yet")
@@ -242,6 +248,9 @@ def main() -> int:
         objective = objective_from(args.objective, args.given) if "objective" in args else ""
         with Journal(args.db, source, domain, seed) as journal:
             revision, state = journal.snapshot()
+            if isinstance(objective, Goal):
+                parameters = domain.objective_parameters.get(objective.name, {})
+                journal.require_not_removed(state, parameters, dict(objective.bindings))
             if args.command == "plan":
                 proposed = plan(
                     domain, state, objective, args.max_states, solver=args.solver, time_limit=args.time_limit
@@ -303,6 +312,9 @@ def main() -> int:
                 }
             elif args.command == "input":
                 output = take_in(journal, args.name, args.given, args.wait)
+            elif args.command == "cleanup":
+                removed = journal.clean_up(args.unchanged_for, args.dry_run)
+                output = {"revision": journal.snapshot()[0], "dry_run": args.dry_run, "removed": removed}
             elif args.command == "attempts":
                 output = [asdict(attempt) | {"action": str(attempt.action)} for attempt in journal.attempts()]
             elif args.command == "resolve":

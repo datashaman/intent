@@ -99,6 +99,28 @@ class Input(Capability):
 
 
 @dataclass
+class Cleanup(Capability):
+    """Removes one old record, and may change others. Neither the planner nor a real step ever does this."""
+
+    old: str = ""  # the parameter that is the old record
+
+    @property
+    def ties(self) -> dict[str, str]:
+        """Which field of the old record says what another parameter is: ``requires order.stock == stock.id``."""
+        found = {}
+        for node in self.requires:
+            if not (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq)):
+                continue
+            left, right = node.left, node.comparators[0]
+            if not (isinstance(left, ast.Attribute) and isinstance(right, ast.Attribute)):
+                continue
+            for its, other in ((left, right), (right, left)):
+                if its.value.id == self.old and its.attr != "id" and other.attr == "id":
+                    found[other.value.id] = its.attr
+        return found
+
+
+@dataclass
 class Domain:
     name: str
     entities: dict[str, dict[str, Field]] = field(default_factory=dict)
@@ -107,6 +129,7 @@ class Domain:
     objectives: dict[str, ast.expr] = field(default_factory=dict)
     evaluations: dict[str, ast.expr] = field(default_factory=dict)
     inputs: dict[str, Input] = field(default_factory=dict)
+    cleanups: dict[str, Cleanup] = field(default_factory=dict)
     objective_parameters: dict[str, dict[str, str]] = field(default_factory=dict)  # for those that have any
 
     @property
@@ -304,21 +327,29 @@ def parse(source: str) -> Domain:
     return domain
 
 
-def parse_parameters(what: str, params: str) -> tuple[dict[str, str], list[str]]:
-    """The entity of each parameter, and the parameters that are marked as new."""
+def parse_parameters(kind: str, name: str, params: str) -> tuple[dict[str, str], str]:
+    """The entity of each parameter, and the one that is marked as new or old, which only these kinds have."""
+    what = f"{kind.capitalize()} {name}"
     require(params.strip(), f"{what} needs at least one parameter")
     bindings: dict[str, str] = {}
-    new = []
+    marked: dict[str, list[str]] = {"new": [], "old": []}
     for param in params.split(","):
-        found = re.fullmatch(rf"\s*(new\s+)?({NAME})\s*:\s*({NAME})\s*", param)
+        found = re.fullmatch(rf"\s*(?:(new|old)\s+)?({NAME})\s*:\s*({NAME})\s*", param)
         require(found is not None, f"Invalid parameter: {param.strip()}")
-        is_new, alias, entity = found.groups()
+        mark, alias, entity = found.groups()
         check_name(alias, "Parameter")
         require(alias not in bindings, f"Duplicate parameter {alias}")
         bindings[alias] = entity
-        if is_new:
-            new.append(alias)
-    return bindings, new
+        if mark:
+            marked[mark].append(alias)
+    for mark, verb, only in (("new", "add", "input"), ("old", "remove", "cleanup")):
+        if kind == only:
+            such_as = f"such as: {mark} order: Order"
+            require(len(marked[mark]) == 1, f"{what} must {verb} exactly one {mark} record, {such_as}")
+        else:
+            article = "an" if only == "input" else "a"
+            require(not marked[mark], f"{what} cannot {verb} a record; only {article} {only} can")
+    return bindings, "".join(marked["new"] + marked["old"])
 
 
 def declare(domain: Domain, checker: Checker, checks: list, head: str, number: int, body: list[Row]) -> None:
@@ -338,23 +369,23 @@ def declare(domain: Domain, checker: Checker, checks: list, head: str, number: i
     if match:
         name, params = match.groups()
         require(name not in domain.objectives, f"Duplicate objective {name}")
-        parameters, new = parse_parameters(f"Objective {name}", params)
-        require(not new, f"Objective {name} cannot add a record; only an input can")
+        parameters, _ = parse_parameters("objective", name, params)
         domain.objectives[name] = predicate = parse_predicate(body, objective=True)
         domain.objective_parameters[name] = parameters
         checks.append((number, lambda: checker.objective(name, parameters, predicate)))
         return
-    match = re.fullmatch(rf"(capability|input)\s+({NAME})\s*\((.*)\)\s*:", head)
+    match = re.fullmatch(rf"(capability|input|cleanup)\s+({NAME})\s*\((.*)\)\s*:", head)
     require(match is not None, f"Unknown declaration: {head}")
     kind, name, params = match.groups()
     # They share their names, because the journal records both the same way.
-    require(name not in domain.capabilities and name not in domain.inputs, f"Duplicate {kind} {name}")
-    bindings, new = parse_parameters(f"{kind.capitalize()} {name}", params)
+    known = {**domain.capabilities, **domain.inputs, **domain.cleanups}
+    require(name not in known, f"Duplicate {kind} {name}")
+    bindings, marked = parse_parameters(kind, name, params)
     if kind == "input":
-        require(len(new) == 1, f"Input {name} must add exactly one new record, such as: new order: Order")
-        cap = Input(name, bindings, new=new[0])
+        cap = Input(name, bindings, new=marked)
+    elif kind == "cleanup":
+        cap = Cleanup(name, bindings, old=marked)
     else:
-        require(not new, f"Capability {name} cannot add a record; only an input can")
         cap = Capability(name, bindings)
     for _, line, line_number in body:
         with at_line(line_number):
@@ -379,6 +410,10 @@ def declare(domain: Domain, checker: Checker, checks: list, head: str, number: i
     if kind == "input":
         domain.inputs[name] = cap
         checks.append((number, lambda: checker.input(cap)))
+        return
+    if kind == "cleanup":
+        domain.cleanups[name] = cap
+        checks.append((number, lambda: checker.cleanup(cap)))
         return
     require(cap.effects, f"Capability {name} needs at least one set or returns clause")
     domain.capabilities[name] = cap
@@ -582,6 +617,18 @@ class Checker:
             require(
                 (entity, name) not in self.returned or target in cap.sets,
                 f"{target} is returned by a real step, so nobody may give it. Add: set {target} = null",
+            )
+
+    def cleanup(self, cap: Cleanup) -> None:
+        self.capability(cap)
+        for effect in cap.effects:
+            with at_line(effect.line):
+                require(not effect.target.startswith(f"{cap.old}."), f"{effect.target} is removed by {cap.name}")
+        for alias in cap.parameters:
+            require(
+                alias in (cap.old, *cap.ties),
+                f"{cap.name} must say which {alias} belongs to the old {cap.old}, such as: "
+                f"requires {cap.old}.{alias} == {alias}.id",
             )
 
     def boolean(self, node: ast.expr, scope: dict[str, str], known: Known) -> None:

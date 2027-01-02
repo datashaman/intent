@@ -1,6 +1,6 @@
 # Design: removing old records
 
-**Status:** accepted, including the recommendations in [§8](#8-decisions). [§9](#9-building-and-testing-it) lists the stages. The first is built.
+**Status:** accepted, including the recommendations in [§8](#8-decisions). [§9](#9-building-and-testing-it) lists the stages. The first two are built; SPEC [§3.9](../SPEC.md#39-cleanup) and [§9.2.2](../SPEC.md#922-cleanups) describe the cleanup exactly.
 
 Since v0.10, [new records can come in](design-adding-records.md) while Intent is in use. Nothing ever goes out, so a database only grows. I measured what that costs with the warehouse example, and tried out the ideas below in a copy of the code.
 

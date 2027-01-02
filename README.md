@@ -57,6 +57,7 @@ Without installing anything, `python3 -m intent_runtime` does the same as `inten
 | `intent run OBJECTIVE order=ID` | The same for one record, if [the objective is about one](SPEC.md#35-invariant-objective-evaluation). Also works for `plan` and `analyse` |
 | `intent analyse OBJECTIVE` | Say whether the objective needs planning at all, or is really a script |
 | `intent input NAME ...` | Report something from outside, such as a new order, if the spec has an [`input`](SPEC.md#38-input) for it. During a run, it waits for the current step |
+| `intent cleanup --unchanged-for DAYS` | Remove old records, if the spec has a [`cleanup`](SPEC.md#39-cleanup) for them. With `--dry-run`, it only says which |
 | `intent status` | Show the current state, and which objectives hold |
 | `intent events` | List every recorded change, with values before and after |
 | `intent attempts` | List real steps and what became of them |
@@ -86,7 +87,7 @@ These options go before the command:
 | [docs/design-mcp-web.md](docs/design-mcp-web.md) | Why MCP servers on the web need more care than ones on your computer |
 | [docs/design-intent-as-mcp-server.md](docs/design-intent-as-mcp-server.md) | Why an assistant can use Intent the way it does, and how a trial with Claude went |
 | [docs/design-adding-records.md](docs/design-adding-records.md) | How new records come in while Intent is in use |
-| [docs/design-removing-records.md](docs/design-removing-records.md) | How old records will be removed again (not built yet) |
+| [docs/design-removing-records.md](docs/design-removing-records.md) | How old records are removed again |
 
 ## Limits
 
@@ -94,7 +95,8 @@ This is a research prototype for small problems, not a production workflow engin
 
 - **Search is exhaustive.** It doesn't scale to large problems as written.
 - **All steps cost the same.** It finds the fewest steps, not the cheapest or fastest.
-- **Records can't be deleted.** New ones can only be reported from outside, not created by a step.
+- **A step can't add or remove records.** New ones are reported from outside, and old ones can be cleaned up.
+- **Cleaning up doesn't erase anything.** The values stay in the history.
 - **There is no** authorization, scheduling, parallel work or approval by people.
 - **Rules can't depend on a value that a real step returns**, such as a price. They can only ask whether it is there.
 - **Nothing is undone automatically.**

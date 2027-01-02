@@ -27,6 +27,7 @@ An Intent **specification** is a single UTF-8 text file (conventionally `*.inten
 - **entities** — record types with typed fields;
 - **capabilities** — parameterised state transitions with preconditions, effects and an event;
 - **inputs** — things that happen outside and are reported, such as a new order;
+- **cleanups** — which old records may be removed, and when;
 - **invariants** — predicates that every reachable state must satisfy;
 - **objectives** — predicates describing desired states;
 - **evaluations** — predicates reported about a state but never enforced.
@@ -59,7 +60,7 @@ The following have fixed meaning and MUST NOT be used as enum values: `true`, `f
 
 Expressions are tokenized as Python, so a Python keyword (`and`, `not`, `in`, `if`, `class`, `True`, `None`, …) could never be referenced in one. Python keywords therefore MUST NOT be used as entity names, field names, parameter names or enum values.
 
-Declaration keywords (`domain`, `entity`, `capability`, `input`, `invariant`, `objective`, `evaluation`) and clause keywords (`requires`, `set`, `returns`, `emits`, `ensure`) are recognised by position only.
+Declaration keywords (`domain`, `entity`, `capability`, `input`, `cleanup`, `invariant`, `objective`, `evaluation`) and clause keywords (`requires`, `set`, `returns`, `emits`, `ensure`) are recognised by position only.
 
 ## 3. Declarations
 
@@ -70,7 +71,7 @@ Declaration keywords (`domain`, `entity`, `capability`, `input`, `invariant`, `o
 ```text
 specification := domain_decl declaration*
 domain_decl   := "domain" WS NAME                        (first significant line, indent 0)
-declaration   := entity | capability | input | invariant | objective | evaluation
+declaration   := entity | capability | input | cleanup | invariant | objective | evaluation
 
 entity        := "entity" WS NAME WS? ":" NEWLINE  field+
 field         := NAME WS? ":" WS? type                   (one per body line)
@@ -88,6 +89,8 @@ clause        := "requires" WS expression
 
 input         := "input" WS NAME WS? "(" input_param (WS? "," input_param)* ")" WS? ":" NEWLINE  clause+
 input_param   := WS? ["new" WS] NAME WS? ":" WS? NAME WS?   (exactly one with "new")
+cleanup       := "cleanup" WS NAME WS? "(" cleanup_param (WS? "," cleanup_param)* ")" WS? ":" NEWLINE  clause+
+cleanup_param := WS? ["old" WS] NAME WS? ":" WS? NAME WS?   (exactly one with "old")
 
 invariant     := "invariant" WS NAME WS? ":" NEWLINE  predicate_block
 objective     := "objective" WS NAME WS? ["(" param (WS? "," param)* ")" WS?] ":" NEWLINE  "ensure" WS predicate_block
@@ -146,7 +149,7 @@ capability reserve(order: Order, stock: Stock):
 - **`returns alias.field`** is an effect whose value comes from a real step ([§3.7](#37-returned-values)).
 - **`emits`** (exactly one) names the event recorded when the transition is committed.
 - Clauses MAY appear in any order; `requires` clauses are evaluated in source order ([§8](#8-transitions)).
-- Capability names MUST be unique, also among the names of inputs.
+- Capability names MUST be unique, also among the names of inputs and cleanups.
 
 ### 3.5 `invariant`, `objective`, `evaluation`
 
@@ -219,6 +222,29 @@ It is written like a capability ([§3.4](#34-capability)), with these difference
 - `returns` is not allowed. A returned field ([§3.7](#37-returned-values)) of the new record MUST be set to `null`, so that nobody can give it.
 
 `input` and `new` are not reserved; a parameter can still be called `new`.
+
+### 3.9 `cleanup`
+
+*New since v0.11.* A cleanup says that an old record may be removed ([§9.2.2](#922-cleanups)). The planner and the analysis never use it.
+
+```text
+cleanup close(old order: Order, stock: Stock):
+    requires order.status == shipped
+    requires order.stock == stock.id
+    set stock.capacity -= order.quantity
+    emits OrderClosed
+```
+
+It is written like a capability ([§3.4](#34-capability)), with these differences:
+
+- Exactly one parameter MUST be marked `old`. It is the record that is removed.
+- Every other parameter MUST be tied to the old record by a `requires` clause that is exactly `old.field == other.id`, or the other way round. So there is only one record that it can be.
+- It MAY set fields of the other records, but not of the old one. All `set` clauses are optional.
+- `returns` is not allowed.
+
+The old record still exists for the expressions, so a quantifier or `sum_where` in the cleanup visits it too. Each such expression goes through all records again for every record that might be removed, which is slow if there are many.
+
+`cleanup` and `old` are not reserved.
 
 ## 4. Expressions
 
@@ -384,7 +410,7 @@ A state is **valid** when it has the shape in [§6.1](#61-shape), every field va
 | Reference integrity (`ref` points to an existing record) | `Rejected` |
 | Invariants | `Rejected` ("Invariant violated: *name*") |
 
-The seed MUST be valid. Records are only added by inputs ([§3.8](#38-input)), and never removed. Reference integrity and invariants depend on the data, so a transition that breaks them is illegal.
+The seed MUST be valid. Records are only added by inputs ([§3.8](#38-input)), and only removed by cleanups ([§3.9](#39-cleanup)). Reference integrity and invariants depend on the data, so a transition that breaks them is illegal.
 
 ## 7. Evaluation semantics
 
@@ -515,7 +541,7 @@ One such set is computed for each false part of the objective, in order, and the
 Live state is stored in SQLite:
 
 - `runtime_state`: a single row holding the specification hash, an integer **revision**, and the canonical state.
-- `events`: one row per committed transition or input — `revision`, event `name`, `capability`, `bindings` (JSON), `changes` (JSON change list) and `committed_at` (SQLite `CURRENT_TIMESTAMP`, UTC).
+- `events`: one row per committed transition, input or removed record — `revision`, event `name`, `capability`, `bindings` (JSON), `changes` (JSON change list) and `committed_at` (SQLite `CURRENT_TIMESTAMP`, UTC).
 
 Rules:
 
@@ -546,6 +572,22 @@ On any failure nothing is written. Unlike a commit, an input is also accepted wi
 - A handler MUST NOT report an input to its own database, since each would wait for the other. If a command of the step does so, this is noticed and refused.
 
 This uses locks on `<database>.door` and `<database>.queue`, which the system frees if a process dies. They only exist once the database has been run with handlers.
+
+#### 9.2.2 Cleanups
+
+*New since v0.11.* `clean_up(unchanged_for, dry_run)` removes old records ([§3.9](#39-cleanup)). On the command line this is `intent cleanup --unchanged-for DAYS`, with `--dry-run` to only say what would be removed. Both give the IDs for each cleanup.
+
+It runs in one `BEGIN IMMEDIATE` transaction:
+
+1. A record is **recent** if an event of the last `unchanged_for` days changed one of its fields. A record that no event has changed comes from the seed. It counts as old as the first event, so if that is recent or there is none, nothing is removed.
+2. The cleanups are applied in the order of the spec, each to every record of its `old` entity, by ID. A record stays if it is recent, if another record referred to it when this cleanup began, if it is tied to a record that doesn't exist, or if a precondition is false. Otherwise the effects are applied and the record is removed. A record that the effects change is recent from then on.
+3. The resulting state is validated, once. If it is not valid → `Rejected`.
+4. While an attempt is open ([§9.4](#94-real-steps)), the cleanup is refused with `StepOpen`, unless it is a dry run.
+5. The state is written, together with one event and one revision for each removed record. Its `capability` is the name of the cleanup, and its change list also has every field of the removed record, with `null` as the value after.
+
+On any failure nothing is written. Like an input, a cleanup is accepted without handlers in a database that is used for real steps.
+
+**The ID of a removed record is never used again.** An input that needs the record, or would add a new one with that ID, is refused with `DomainError`, and so is `plan`, `run` or `analyse` on the command line for an objective about it. The message says when it was removed. Reporting an input again still works as in [§9.2.1](#921-inputs), because that only looks at the events.
 
 ### 9.3 Running an objective
 
@@ -842,11 +884,11 @@ Deliberate limitations of v0.11:
 3. **`str` to `ref` is checked at runtime.** Assigning or comparing a `str` with a `ref(E)` is allowed statically; a dangling reference is rejected when the transition runs.
 4. **Expressions fit on one line.** Only block quantifiers ([§3.6](#36-predicate-blocks)) span lines.
 
-Out of scope for v0.11 (see also the [README](README.md#limits)): deleting records, creating them as a step of a plan, authorization, timers, human tasks, and action costs or priorities.
+Out of scope for v0.11 (see also the [README](README.md#limits)): adding or removing records as a step of a plan, authorization, timers, human tasks, and action costs or priorities.
 
 ## 11. Conformance
 
-`tests/test_runtime.py`, `tests/test_inputs.py`, `tests/test_effects.py`, `tests/test_commands.py` and `tests/test_assistant.py` are the executable conformance suite for the behaviour above. Notable cases:
+`tests/test_runtime.py`, `tests/test_inputs.py`, `tests/test_cleanups.py`, `tests/test_effects.py`, `tests/test_commands.py` and `tests/test_assistant.py` are the executable conformance suite for the behaviour above. Notable cases:
 
 | Section | Test |
 |---|---|
@@ -857,6 +899,7 @@ Out of scope for v0.11 (see also the [README](README.md#limits)): deleting recor
 | §4.1, §5 | `test_parser_resolves_unknown_bindings_and_disallows_code_execution`, `test_errors_report_the_offending_line` |
 | §4.2 | `test_implies_call_form_matches_infix_form` |
 | §3.8, §9.2.1 | `tests/test_inputs.py` |
+| §3.9, §9.2.2 | `tests/test_cleanups.py` |
 | §3.5 | `OneRecordTests` in `tests/test_runtime.py` |
 | §5.1–§5.3 | `test_expressions_are_statically_typed`, `test_enum_constants_are_scoped_to_their_enum` |
 | §5.4 | `test_nullable_fields_require_a_guard` |

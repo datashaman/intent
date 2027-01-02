@@ -22,6 +22,7 @@ from .independence import Independence
 from .language import (
     Capability,
     Checker,
+    Cleanup,
     Domain,
     DomainError,
     Field,
@@ -101,7 +102,7 @@ class StepOpen(DomainError):
     def __init__(self, attempt: Attempt):
         super().__init__(
             f"Nothing is recorded, because it is not known yet whether attempt {attempt.id}, {attempt.action}, was "
-            "done. Report this again once that is settled"
+            "done. Try this again once that is settled"
         )
         self.attempt = attempt
 
@@ -270,6 +271,47 @@ def arrival(
     ]
     updates += updates_by(domain, view, source, scope, label)
     return updated(domain, state, updates), updates
+
+
+def remove_old(
+    domain: Domain, state: State, recent: set[tuple[str, str]]
+) -> list[tuple[Cleanup, dict[str, str], list[dict[str, Any]]]]:
+    """Apply each cleanup to all records it fits, changing ``state`` and giving the bindings and changes of each. It
+    leaves alone what other records refer to, and the (entity, ID) pairs in ``recent``. The state must be validated
+    afterwards: doing so for each record takes hours."""
+    removals = []
+    for cap in domain.cleanups.values():
+        entity = cap.parameters[cap.old]
+        in_use = {
+            record[name]
+            for other, fields in domain.entities.items()
+            for name, spec in fields.items()
+            if spec.kind == "ref" and spec.values[0] == entity
+            for other_id, record in state[other].items()
+            if (other, other_id) != (entity, record[name])
+        }
+        for old_id in sorted(state[entity]):
+            if old_id in in_use or (entity, old_id) in recent:
+                continue
+            record, ties = state[entity][old_id], cap.ties
+            bindings = {alias: old_id if alias == cap.old else record[ties[alias]] for alias in cap.parameters}
+            scope = {alias: (other, bindings[alias]) for alias, other in cap.parameters.items()}
+            if any(other_id not in state[other] for other, other_id in scope.values()):
+                continue  # nothing is filled in, or something that is not an ID
+            try:
+                changes = updates_by(domain, state, cap, scope, cap.name)
+            except Rejected:
+                continue
+            for change in changes:
+                state[change["entity"]][change["id"]][change["field"]] = change["after"]
+                recent.add((change["entity"], change["id"]))
+            del state[entity][old_id]
+            changes += [
+                {"entity": entity, "id": old_id, "field": name, "before": value, "after": None}
+                for name, value in record.items()
+            ]
+            removals.append((cap, bindings, changes))
+    return removals
 
 
 def returned_fields(domain: Domain, action: Action) -> dict[str, Field]:
@@ -784,14 +826,20 @@ class Journal:
         return self._write(expected_revision + 1, new_state, event, action.capability, dict(action.bindings), changes)
 
     def _write(self, revision: int, state: State, event: str, name: str, bindings: dict, changes: list) -> int:
+        self._write_state(revision, state)
+        self._write_event(revision, event, name, bindings, changes)
+        return revision
+
+    def _write_state(self, revision: int, state: State) -> None:
         self.connection.execute(
             "UPDATE runtime_state SET revision=?, state=? WHERE singleton=1", (revision, canonical(state))
         )
+
+    def _write_event(self, revision: int, event: str, name: str, bindings: dict, changes: list) -> None:
         self.connection.execute(
             "INSERT INTO events(revision,name,capability,bindings,changes) VALUES (?,?,?,?,?)",
             (revision, event, name, json.dumps(bindings), json.dumps(changes)),
         )
-        return revision
 
     def take_in(self, name: str, bindings: Mapping[str, str], given: Values) -> tuple[dict[str, Any], bool]:
         """Record an input. Returns its event, and whether it is new: if the same thing was reported before,
@@ -806,6 +854,7 @@ class Journal:
             earlier = self._reported(source, bindings, values)
             if earlier is not None:
                 return earlier, False
+            self.require_not_removed(state, source.parameters, bindings)
             new_state, changes = arrival(self.domain, state, source, bindings, values)
             attempt = self.open_attempt()
             if attempt is not None:
@@ -817,19 +866,67 @@ class Journal:
         """The event of this input with the same new record, if there is one. It must have had the same values.
         That is not what the record holds now, which may have changed since."""
         entity, new_id = source.parameters[source.new], bindings[source.new]
+        event = self._event_about(source, source.new, new_id)
+        if event is not None:
+            before = event["bindings"] | {
+                f"{source.new}.{change['field']}": change["after"]
+                for change in event["changes"]
+                if (change["entity"], change["id"]) == (entity, new_id)
+            }
+            now = {**bindings, **values}
+            different = [f"{k} was {before[k]!r} and is now {v!r}" for k, v in now.items() if before[k] != v]
+            require(not different, f"{entity} {new_id} was reported before, but {', '.join(different)}")
+        return event
+
+    def _event_about(self, cap: Capability, alias: str, record_id: str) -> dict[str, Any] | None:
+        """The first event of ``cap`` in which ``alias`` was this record."""
         # The text of the ID narrows it down without reading the whole history. It could be another record's ID too.
-        for event in self._events("capability = ? AND instr(bindings, ?)", source.name, json.dumps(new_id)):
-            if event["bindings"][source.new] == new_id:
-                before = event["bindings"] | {
-                    f"{source.new}.{change['field']}": change["after"]
-                    for change in event["changes"]
-                    if (change["entity"], change["id"]) == (entity, new_id)
-                }
-                now = {**bindings, **values}
-                different = [f"{k} was {before[k]!r} and is now {v!r}" for k, v in now.items() if before[k] != v]
-                require(not different, f"{entity} {new_id} was reported before, but {', '.join(different)}")
-                return event
-        return None
+        events = self._events("capability = ? AND instr(bindings, ?)", cap.name, json.dumps(record_id))
+        return next((event for event in events if event["bindings"][alias] == record_id), None)
+
+    def require_not_removed(self, state: State, parameters: Mapping[str, str], bindings: Mapping[str, str]) -> None:
+        """Say so if a record is not there because it was cleaned up. Its ID can't be used for a new one either, or
+        old work that is reported again would be done again."""
+        for alias, record_id in bindings.items():
+            entity = parameters.get(alias)
+            for cap in self.domain.cleanups.values():
+                if cap.parameters[cap.old] != entity or record_id in state[entity]:
+                    continue
+                event = self._event_about(cap, cap.old, record_id)
+                when = event and f"at {event['committed_at']} UTC (revision {event['revision']})"
+                require(event is None, f"{entity} {record_id} was removed {when}, and its ID can't be used again")
+
+    def clean_up(self, unchanged_for: int, dry_run: bool = False) -> dict[str, list[str]]:
+        """Remove what the cleanups of the spec allow, if it has not changed for this many days. Gives the IDs for each
+        cleanup. All of it is removed, or nothing."""
+        require(self.domain.cleanups, "The spec has no cleanup, so nothing may be removed")
+        require(unchanged_for >= 0, "The number of days must be 0 or more")
+        removed: dict[str, list[str]] = {name: [] for name in self.domain.cleanups}
+        before = f"-{unchanged_for} days"
+        with self._transaction():
+            revision, state = self.snapshot()
+            # What never changed comes from the seed, and is at least as old as the first event.
+            query = "SELECT 1 FROM events WHERE committed_at <= datetime('now', ?)"
+            if self.connection.execute(query, (before,)).fetchone() is None:
+                return removed
+            later = self._events("committed_at > datetime('now', ?)", before)
+            recent = {(change["entity"], change["id"]) for event in later for change in event["changes"]}
+            removals = remove_old(self.domain, state, recent)
+            try:
+                validate_state(self.domain, state)
+            except Rejected as exc:
+                raise Rejected(f"Nothing is removed, because the result would be illegal. {exc}") from exc
+            for cap, bindings, _ in removals:
+                removed[cap.name].append(bindings[cap.old])
+            if dry_run or not removals:
+                return removed
+            attempt = self.open_attempt()
+            if attempt is not None:
+                raise StepOpen(attempt)
+            self._write_state(revision + len(removals), state)
+            for number, (cap, bindings, changes) in enumerate(removals, revision + 1):
+                self._write_event(number, cap.event, cap.name, bindings, changes)
+        return removed
 
     def commit(self, action: Action, expected_revision: int, record_only: bool = False) -> int:
         """Record an action without doing anything real. Once a database has had real steps, that would mark

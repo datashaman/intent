@@ -248,6 +248,8 @@ class Assistant:
 
     def proposed(self, journal: Journal, goal: Objective, without: Sequence[Action]) -> tuple[int, list[Action]]:
         revision, state = journal.snapshot()
+        if isinstance(goal, Goal):
+            journal.require_not_removed(state, self.domain.objective_parameters.get(goal.name, {}), dict(goal.bindings))
         return revision, list(plan(self.domain, state, goal, self.max_states, exclude=without).actions)
 
     def actions(self, journal: Journal, steps: Sequence[str]) -> list[Action]:
