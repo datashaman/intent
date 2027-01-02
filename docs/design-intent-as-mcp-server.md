@@ -131,4 +131,4 @@ Our own again, with the standard library, for the same reasons as the client. It
 
 Nothing changes in the language or the database.
 
-If you'd rather solve the last point of §8 first, that is a separate design: adding new records to a running database without breaking the rules. It would make Intent more useful on the command line too.
+If you'd rather solve the last point of §8 first, that is a separate design: [adding new records to a running database](design-adding-records.md) without breaking the rules. It would make Intent more useful on the command line too.
