@@ -88,6 +88,7 @@ These options go before the command:
 | [docs/design-intent-as-mcp-server.md](docs/design-intent-as-mcp-server.md) | Why an assistant can use Intent the way it does, and how a trial with Claude went |
 | [docs/design-adding-records.md](docs/design-adding-records.md) | How new records come in while Intent is in use |
 | [docs/design-removing-records.md](docs/design-removing-records.md) | How old records are removed again |
+| [docs/design-changing-the-spec.md](docs/design-changing-the-spec.md) | How a database will move to a changed spec (not built yet) |
 
 ## Limits
 
