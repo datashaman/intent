@@ -11,17 +11,24 @@ plan starts with an action in the subset. The subset T is closed under three rul
 Take a shortest plan and the first of its actions, x, that is in T. By rule 3 x is already legal, or an
 earlier action would be in T. By rule 2 x does not interfere with the actions before it, so it can be moved
 to the front without changing the legality of any step, or the result. So trying only T loses nothing.
+
+Actions that can never happen are left out from the start (see ``possible``). Otherwise every finished record
+slows the search down: to rule 3, undoing old work would look like a way to make such an action legal.
 """
 
 from __future__ import annotations
 
 import ast
+import copy
+import itertools
+import math
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
-from .language import Domain, Scope, State, binder, boolean, evaluate, facts
+from .language import Domain, DomainError, Scope, State, binder, boolean, evaluate, facts
 
 Variable = tuple[str, str, str]  # (entity, record ID, field)
+COMBINATIONS = 64  # of field values to try, before assuming that a precondition can hold
 
 
 def members(mask: int) -> Iterator[int]:
@@ -49,14 +56,10 @@ class Independence:
         self.actions: list[Any] = []
         self.scopes: list[Scope] = []
         self.writes: list[set[Variable]] = []
-        for action in actions:
-            cap = domain.capabilities[action.capability]
-            scope = {alias: (cap.parameters[alias], record) for alias, record in action.bindings}
-            targets = [(*scope[alias], name) for alias, name in (e.target.split(".") for e in cap.effects)]
-            if len(set(targets)) == len(targets) and self.ever_possible(cap.requires, scope):
-                self.actions.append(action)
-                self.scopes.append(scope)
-                self.writes.append(set(targets))
+        for action, scope, targets in self.possible(actions):
+            self.actions.append(action)
+            self.scopes.append(scope)
+            self.writes.append(set(targets))
         self.goals = [
             (node, scope, self.reads(node, scope)) for node, scope in self.parts(domain.objectives[objective])
         ]
@@ -93,12 +96,67 @@ class Independence:
             for i in range(len(self.actions))
         ]
 
-    def ever_possible(self, requires: list[ast.expr], scope: Scope) -> bool:
-        """False if a precondition that no action can affect does not hold."""
-        # In source order, because a precondition may rely on a null guard in an earlier one.
-        return all(
-            boolean(evaluate(node, self.domain, self.state, scope)) for node in requires if not self.reads(node, scope)
-        )
+    def possible(self, actions: Iterable[Any]) -> list[tuple[Any, Scope, list[Variable]]]:
+        """The actions that might happen, with their scopes and the variables they write.
+
+        Starts with the values that fields have now, and adds what the possible actions set, until nothing
+        changes. Each field is looked at by itself, so this can keep an action that never happens, but never
+        drops one that could."""
+        found, waiting = {}, []
+        for i, action in enumerate(actions):
+            cap = self.domain.capabilities[action.capability]
+            scope = {alias: (cap.parameters[alias], record) for alias, record in action.bindings}
+            targets = [(*scope[alias], name) for alias, name in (e.target.split(".") for e in cap.effects)]
+            if len(set(targets)) == len(targets):
+                waiting.append((i, action, scope, targets, [(node, self.reads(node, scope)) for node in cap.requires]))
+        values: dict[Variable, list[Any] | None] = {}  # only what differs from now; None: it could be anything
+        trial = copy.deepcopy(self.state)
+        growing = True
+        while growing:
+            growing, still_waiting = False, []
+            for candidate in waiting:
+                i, action, scope, targets, requires = candidate
+                # In source order, because a precondition may rely on a null guard in an earlier one.
+                if not all(self.can_hold(node, scope, used, values, trial) for node, used in requires):
+                    still_waiting.append(candidate)
+                    continue
+                found[i] = (action, scope, targets)
+                growing = True
+                for target, effect in zip(targets, self.domain.capabilities[action.capability].effects, strict=True):
+                    known = values.setdefault(target, [self.value(target)])
+                    if effect.operator != "=" or self.reads(effect.expression, scope):
+                        values[target] = None
+                    elif known is not None:
+                        try:
+                            value = evaluate(effect.expression, self.domain, self.state, scope)
+                        except DomainError:  # a null: can_hold only assumed that the guard against it holds
+                            continue
+                        if value not in known:
+                            known.append(value)
+            waiting = still_waiting
+        return [found[i] for i in sorted(found)]
+
+    def value(self, variable: Variable) -> Any:
+        entity, record, name = variable
+        return self.state[entity][record][name]
+
+    def can_hold(self, node: ast.expr, scope: Scope, used: set[Variable], values, trial: State) -> bool:
+        """False if ``node`` is false for every combination of the values its fields can have. ``trial`` is a
+        copy of the state to try them in. What earlier calls left there doesn't matter: this sets every field
+        that ``node`` reads and that can change."""
+        variables = sorted(used)
+        choices = [values.get(variable, [self.value(variable)]) for variable in variables]
+        if None in choices or math.prod(map(len, choices)) > COMBINATIONS:
+            return True
+        try:
+            for combination in itertools.product(*choices):
+                for (entity, record, name), value in zip(variables, combination, strict=True):
+                    trial[entity][record][name] = value
+                if boolean(evaluate(node, self.domain, trial, scope)):
+                    return True
+            return False
+        except DomainError:  # a null that an earlier precondition guards against, in some other combination
+            return True
 
     def parts(self, node: ast.expr, scope: Scope | None = None) -> Iterator[tuple[ast.expr, Scope]]:
         """Split a predicate into parts that must all hold: one per record for ``forall``, one per operand

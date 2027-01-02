@@ -1,6 +1,6 @@
 # Design: adding records to a running database
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. Nothing is built yet, apart from a small trial version.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. The first one is built; [SPEC §9.1.3](../SPEC.md#913-independent-actions) describes it exactly.
 
 This would solve the biggest limit of [Intent as an MCP server](design-intent-as-mcp-server.md): "ship this new order" is impossible, because every order comes from the seed file.
 

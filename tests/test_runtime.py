@@ -1161,6 +1161,152 @@ objective both:
             state, _ = transition(domain, state, action("reserve", order=f"o{i}", stock=stock))
         self.assertEqual(plan(domain, state, "fulfil_orders").states_examined, 9)
 
+    def found_by_both(self, domain, state, objective, message):
+        """The length of the plan that both searches find, or None."""
+        lengths = []
+        for reduce in (False, True):
+            try:
+                lengths.append(len(plan(domain, state, objective, reduce=reduce).actions))
+            except NoPlan:
+                lengths.append(None)
+        self.assertEqual(*lengths, message)
+        return lengths[0]
+
+    def test_agrees_with_full_search_on_warehouses_with_a_history(self):
+        rng, lengths = random.Random(0), []
+        domain = parse((ROOT / "examples" / "warehouse" / "warehouse.intent").read_text())
+        for _ in range(300):
+            stocks = {name: {"sku": rng.choice("WG"), "available": rng.randint(0, 3)} for name in ("north", "south")}
+            orders = {}
+            for i in range(rng.randint(1, 3)):
+                status, stock = (
+                    rng.choice(["pending", "pending", "reserved", "packed", "shipped"]),
+                    rng.choice([*stocks]),
+                )
+                new = status == "pending"
+                orders[f"o{i}"] = {
+                    "sku": rng.choice("WG") if new else stocks[stock]["sku"],
+                    "quantity": rng.randint(1, 3),
+                    "paid": not new or rng.random() < 0.8,
+                    "status": status,
+                    "stock": None if new else stock,
+                    "tracking": "1Z999" if status == "shipped" else None,
+                }
+            for name, stock in stocks.items():
+                stock["capacity"] = stock["available"] + sum(
+                    o["quantity"] for o in orders.values() if o["stock"] == name
+                )
+            state = {"Order": orders, "Stock": stocks}
+            for objective in domain.objectives:
+                lengths.append(self.found_by_both(domain, state, objective, state))
+        self.assertGreater(lengths.count(None), 50)
+        self.assertGreater(sum(1 for n in lengths if n and n >= 4), 40)
+
+    def values(self, rng):
+        """A random puzzle with fields that are set to a constant, copied, counted or emptied."""
+
+        def condition():
+            x, y = rng.sample("so", 2)
+            return rng.choice(
+                [f"{x}.e == {v}" for v in "abc"]
+                + [f"{x}.e != {rng.choice('abc')}", f"{x}.e == {y}.f", f"{x}.f {rng.choice(['==', '!='])} null"]
+                + [f"{x}.f == {rng.choice('abc')}", f"{x}.n == {rng.randint(1, 2)}", f"{x}.n > {y}.n"]
+                + [f"{x}.fixed != null and {x}.fixed > 0"]
+            )
+
+        effects = [*(f"s.e = {v}" for v in "abc"), "s.e = o.e", "s.f = o.e", "s.f = o.f", "s.f = null", "s.f = b"]
+        effects += ["s.n += 1", "s.n = 0", "s.n = 2", "s.n = o.n"]
+        lines = ["domain values", "entity S:", "    e: enum(a, b, c)", "    f: enum(a, b, c)?", "    n: int"]
+        lines += ["    fixed: int?"]
+        for i in range(rng.randint(5, 8)):
+            lines.append(f"capability c{i}(s: S, o: S):")
+            lines += [f"    requires {condition()}" for _ in range(rng.choice([0, 1, 1, 1]))]
+            chosen = {effect.split()[0]: effect for effect in rng.sample(effects, rng.choice([1, 1, 2]))}
+            lines += [*(f"    set {effect}" for effect in chosen.values()), "    emits E"]
+        lines += ["invariant small:", "    forall s in S:", "        s.n <= 2"]
+        lines += ["objective o:", "    ensure forall s in S:"]
+        goal = rng.sample([f"s.e == {rng.choice('bc')}", "s.f != null", "s.n == 2"], rng.choice([1, 2]))
+        return "\n".join([*lines, f"        {' and '.join(goal)}"])
+
+    def test_agrees_with_full_search_on_random_values(self):
+        rng, lengths = random.Random(0), []
+        while len(lengths) < 250:
+            source = self.values(rng)
+            try:
+                domain = parse(source)
+            except DomainError:  # two preconditions check the same field for null
+                continue
+            start = {"e": "abc", "f": [None, *"abc"], "n": [0, 0, 1], "fixed": [None, 0, 1, 1]}
+            state = {"S": {record: {name: rng.choice(some) for name, some in start.items()} for record in "xy"}}
+            lengths.append(self.found_by_both(domain, state, "o", source))
+        self.assertGreater(lengths.count(None), 50)
+        self.assertGreater(sum(1 for n in lengths if n and n >= 3), 30)
+
+    def test_finished_work_does_not_slow_the_search(self):
+        # Shipped orders can be cancelled here, but never reserved again, so there is no reason to cancel them.
+        domain = parse((ROOT / "examples" / "warehouse" / "warehouse.intent").read_text())
+        new = {"sku": "WIDGET", "quantity": 1, "paid": True, "status": "pending", "stock": None, "tracking": None}
+        old = {**new, "status": "shipped", "stock": "north", "tracking": "1Z999"}
+        examined = []
+        for history in (0, 30):
+            state = {
+                "Order": {"y": {**new}, "z": {**new}, **{f"old{i}": {**old} for i in range(history)}},
+                "Stock": {"north": {"sku": "WIDGET", "capacity": history + 2, "available": 2}},
+            }
+            found = plan(domain, state, "fulfil_orders", max_states=100)
+            self.assertEqual(len(found.actions), 6)
+            examined.append(found.states_examined)
+        self.assertEqual(examined[0], examined[1])
+
+    def test_steps_that_become_possible_later_are_kept(self):
+        # One needs a number that only adding up reaches, and compares one that is null at first.
+        domain = parse("""domain d
+entity S:
+    n: int
+    m: int?
+    ready: bool
+capability add(s: S):
+    set s.n += 1
+    emits E
+capability fill(s: S):
+    requires s.n == 2
+    set s.m = 3
+    emits E
+capability finish(s: S):
+    requires s.m != null
+    requires s.m > 0
+    set s.ready = true
+    emits E
+objective all_ready:
+    ensure forall s in S:
+        s.ready
+""")
+        found = plan(domain, {"S": {"one": {"n": 0, "m": None, "ready": False}}}, "all_ready")
+        self.assertEqual([a.capability for a in found.actions], ["add", "add", "fill", "finish"])
+
+    def test_a_guard_with_too_many_combinations_still_guards(self):
+        # Whether anything is on could go many ways, so the planner doesn't work it out. It must not then
+        # calculate with the null that the same precondition guards against.
+        domain = parse("""domain d
+entity S:
+    on: bool
+    limit: int?
+    n: int
+capability switch(s: S):
+    set s.on = true
+    emits E
+capability lift(s: S):
+    requires s.limit != null and exists(o in S, o.on)
+    set s.n = s.limit + 1
+    emits E
+objective some:
+    ensure exists s in S:
+        s.n == 4
+""")
+        records = {f"s{i}": {"on": False, "limit": 3 if i == 5 else None, "n": 0} for i in range(8)}
+        found = plan(domain, {"S": records}, "some")
+        self.assertEqual([str(a) for a in found.actions], ["switch(s=s0)", "lift(s=s5)"])
+
 
 if __name__ == "__main__":
     unittest.main()

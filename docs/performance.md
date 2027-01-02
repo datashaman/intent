@@ -28,6 +28,14 @@ In other domains, Intent works out which steps can't affect each other and doesn
 
 The default limit is 10,000 states, so 7 orders need `--max-states 20000`. This option goes before the command. Reaching the limit does not mean that there is no plan.
 
+Finished records hardly matter, because Intent leaves out steps that can never happen again. This is the [warehouse](../examples/README.md#doing-real-work) with 2 new orders and a history of shipped ones:
+
+| Shipped orders | v0.9.0 | Now |
+|---|---:|---:|
+| 20 | 4,582 states, 12 s | 12 states, < 0.1 s |
+| 40 | over 50 s | 12 states, < 0.1 s |
+| 1,000 | not attempted | 12 states, 0.6 s |
+
 ## What is still slow
 
 - **Impossible rosters**, unless you use clingo. The staffing rules link the shifts, so few orders can be skipped. With too few senior shifts available, 4 days and 4 workers took 2,847 states and 6 s, and 5 workers reached the limit.

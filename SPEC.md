@@ -457,6 +457,13 @@ A plan is therefore always checked by this runtime. `NoPlan` is not: it relies o
 
 Two actions **interfere** if one writes a field the other reads or writes. What an action reads includes its preconditions, its effect expressions, and everything read by each invariant that its writes could break. Invariants are split into parts, one per record for an outer `forall` and one per operand for `and`, so a rule about one order does not tie it to other orders. Actions that do not interfere can be swapped without changing whether either is legal, or the result.
 
+Actions that can never happen are left out before the search starts. *New since v0.9.* The values each field could get are collected as follows: start with its current value, and add what an action sets, if its preconditions can hold with the values collected so far. This is repeated until nothing is added. Each field is looked at by itself, so an action that never happens may be kept, but one that could happen is never left out. In particular:
+
+- A value that depends on a field that can change, or is set with `+=` or `-=`, means that the field could get any value.
+- A precondition is assumed to be able to hold if it reads such a field, or if its fields have more than 64 combinations of values.
+
+This keeps finished records from slowing down the search, such as an order that is shipped and can never be `pending` again.
+
 In each state, the breadth-first search tries only the legal actions in a **strong stubborn set** `T`, which is closed under these rules:
 
 1. `T` contains every action that writes a field read by some part of the objective that is currently false.
