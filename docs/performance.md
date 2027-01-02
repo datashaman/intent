@@ -30,7 +30,7 @@ The default limit is 10,000 states, so 7 orders need `--max-states 20000`. This 
 
 Finished records hardly matter, because Intent leaves out steps that can never happen again. This is the [warehouse](../examples/README.md#doing-real-work) with 2 new orders and a history of shipped ones:
 
-| Shipped orders | v0.9.0 | Now |
+| Shipped orders | v0.9.0 | v0.10.0 |
 |---|---:|---:|
 | 20 | 4,582 states, 12 s | 12 states, < 0.1 s |
 | 40 | over 50 s | 12 states, < 0.1 s |

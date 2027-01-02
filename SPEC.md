@@ -155,7 +155,7 @@ Each declares a named boolean predicate without free bindings, except for the pa
 - An **objective** body MUST begin with `ensure `, followed by a predicate block.
 - **Invariants** constrain every state ([§6.3](#63-state-validity)).
 - **Objectives** are goals for the planner ([§9](#9-planning-and-execution)).
-- An objective MAY have **parameters**, written as in a capability, to be about some records instead of all. *New since v0.9.*
+- An objective MAY have **parameters**, written as in a capability, to be about some records instead of all. *New in v0.10.*
 
   ```text
   objective ship_order(order: Order):
@@ -200,7 +200,7 @@ A stand-in is never recorded. An action that returns a value cannot be committed
 
 ### 3.8 `input`
 
-*New since v0.9.* An input is something that happens outside and is reported ([§9.2.1](#921-inputs)). The planner and the analysis never use it.
+*New in v0.10.* An input is something that happens outside and is reported ([§9.2.1](#921-inputs)). The planner and the analysis never use it.
 
 ```text
 input receive(new order: Order):
@@ -491,7 +491,7 @@ A plan is therefore always checked by this runtime. `NoPlan` is not: it relies o
 
 Two actions **interfere** if one writes a field the other reads or writes. What an action reads includes its preconditions, its effect expressions, and everything read by each invariant that its writes could break. Invariants are split into parts, one per record for an outer `forall` and one per operand for `and`, so a rule about one order does not tie it to other orders. Actions that do not interfere can be swapped without changing whether either is legal, or the result.
 
-Actions that can never happen are left out before the search starts. *New since v0.9.* The values each field could get are collected as follows: start with its current value, and add what an action sets, if its preconditions can hold with the values collected so far. This is repeated until nothing is added. Each field is looked at by itself, so an action that never happens may be kept, but one that could happen is never left out. In particular:
+Actions that can never happen are left out before the search starts. *New in v0.10.* The values each field could get are collected as follows: start with its current value, and add what an action sets, if its preconditions can hold with the values collected so far. This is repeated until nothing is added. Each field is looked at by itself, so an action that never happens may be kept, but one that could happen is never left out. In particular:
 
 - A value that depends on a field that can change, or is set with `+=` or `-=`, means that the field could get any value.
 - A precondition is assumed to be able to hold if it reads such a field, or if its fields have more than 64 combinations of values.
@@ -506,7 +506,7 @@ In each state, the breadth-first search tries only the legal actions in a **stro
 
 If a plan exists from a state, some shortest plan starts with an action in `T`. Take a shortest plan, and the first action in it that belongs to `T`; rule 1 guarantees there is one. Rule 3 means it is already legal, since otherwise an earlier action would be in `T`. Rule 2 means it does not interfere with the actions before it, so it can be moved to the front. The search therefore still finds a shortest plan, and still exhausts the graph only if there is none.
 
-If only one part of the objective is false at the start, the search also uses a lower bound on the steps that are still needed. *New since v0.9.* It is the number of rounds after which that part could hold if, in each round, every action that could happen were done at once, with the collected values as above. States are then examined in order of the steps so far plus this bound, instead of only the steps so far. States from which the objective is never reached are not examined. This never misses a shortest plan, because one step can lower the bound by at most one. With it, an objective about one record does not get much slower when many others are waiting. It is not used for more parts, because it says little there.
+If only one part of the objective is false at the start, the search also uses a lower bound on the steps that are still needed. *New in v0.10.* It is the number of rounds after which that part could hold if, in each round, every action that could happen were done at once, with the collected values as above. States are then examined in order of the steps so far plus this bound, instead of only the steps so far. States from which the objective is never reached are not examined. This never misses a shortest plan, because one step can lower the bound by at most one. With it, an objective about one record does not get much slower when many others are waiting. It is not used for more parts, because it says little there.
 
 One such set is computed for each false part of the objective, in order, and the first with the fewest legal actions is used. The search stops looking once a set has at most one.
 
@@ -525,7 +525,7 @@ Rules:
 
 #### 9.2.1 Inputs
 
-*New since v0.9.* `take_in(name, bindings, given)` records an input ([§3.8](#38-input)): the ID of the new record and of each existing one, and a value for each given field. On the command line this is `intent input NAME`, with `alias=ID` for each parameter and `alias.field=VALUE` for each given field. A given field that is left out is `null`, which MUST be allowed by its type.
+*New in v0.10.* `take_in(name, bindings, given)` records an input ([§3.8](#38-input)): the ID of the new record and of each existing one, and a value for each given field. On the command line this is `intent input NAME`, with `alias=ID` for each parameter and `alias.field=VALUE` for each given field. A given field that is left out is `null`, which MUST be allowed by its type.
 
 It runs in one `BEGIN IMMEDIATE` transaction:
 
@@ -555,7 +555,7 @@ This uses locks on `<database>.door` and `<database>.queue`, which the system fr
 2. Plan. If the plan is empty, stop and return the committed actions.
 3. Commit each planned action in turn, with the revision from the previous commit.
 4. If an action fails ([§9.4](#94-real-steps)), rule it out for the rest of the run and go back to step 1.
-5. On `Conflict`, go back to step 1. After more than `max_conflicts` (default 3) conflicts in a row, without committing anything in between, re-raise it. *New since v0.9:* before, all conflicts of a run counted. A run with handlers has no limit, since only an input can cause one there, and it takes at least one step between them.
+5. On `Conflict`, go back to step 1. After more than `max_conflicts` (default 3) conflicts in a row, without committing anything in between, re-raise it. *New in v0.10:* before, all conflicts of a run counted. A run with handlers has no limit, since only an input can cause one there, and it takes at least one step between them.
 
 Running an objective that already holds commits nothing. A run interrupted part-way can be resumed by running the same objective again.
 
