@@ -773,7 +773,25 @@ The result also contains the number of explored and live states, the number of d
 
 Classification depends on the start state as well as the specification. The same domain can be `forced` from one state and `free` from another, for example when a second article is approved.
 
-### 9.6 Error classes
+### 9.6 Serving an assistant
+
+*New since v0.10.* `intent mcp-server` is an MCP server over standard input and output, for an assistant to use. It speaks version 2026-07-28 of MCP, and the older versions that begin with a handshake. The spec, the seed and the name of the database are fixed when it starts, and it stops at once if there is a mistake in them. These tools only look:
+
+| Tool | Arguments | Answer |
+|---|---|---|
+| `status` | `record`: only the record with this ID | The same as `intent status`, as JSON |
+| `rules` | | The text of the spec |
+| `plan` | `objective`, and `records` if it has parameters: `{"order": "D-new"}` | `objective`, `records`, `revision` and `steps`, as JSON |
+| `history` | `record`: only what involves the record with this ID | The latest `attempts` and `changes`, newest first, as JSON |
+
+- If there is an open attempt ([§9.4](#94-real-steps)), `status` and `plan` also say so, under `unsettled`, with the command for a person to settle it. There is no tool for that.
+- `status` and `history` show at most about 20,000 characters of records or changes, and say how many they left out.
+- What goes wrong in a tool, such as `NoPlan`, is an answer with `isError`, so that the assistant sees it.
+- It answers one call at a time. A call that is cancelled is stopped and gets no answer. The server stops when its input is closed, or with Ctrl-C.
+
+[The design](docs/design-intent-as-mcp-server.md) explains the choices. Carrying out a plan and reporting inputs are not built yet.
+
+### 9.7 Error classes
 
 All errors derive from `DomainError` (itself a `ValueError`):
 
@@ -803,7 +821,7 @@ Out of scope for v0.10 (see also the [README](README.md#limits)): deleting recor
 
 ## 11. Conformance
 
-`tests/test_runtime.py`, `tests/test_inputs.py`, `tests/test_effects.py` and `tests/test_commands.py` are the executable conformance suite for the behaviour above. Notable cases:
+`tests/test_runtime.py`, `tests/test_inputs.py`, `tests/test_effects.py`, `tests/test_commands.py` and `tests/test_assistant.py` are the executable conformance suite for the behaviour above. Notable cases:
 
 | Section | Test |
 |---|---|

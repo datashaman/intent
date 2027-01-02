@@ -1,6 +1,6 @@
 # Design: Intent as an MCP server
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. The first one is built; [SPEC §9.6](../SPEC.md#96-serving-an-assistant) describes it exactly.
 
 This builds on [real steps](design-real-steps.md) and is the other direction of [MCP tools as handlers](design-mcp-tools.md).
 
@@ -111,7 +111,7 @@ Nothing new was needed for that. The attempts, the lock and the `check` already 
 
 Our own again, with the standard library, for the same reasons as the client. It would be started by the assistant and speak over standard input and output.
 
-- **Versions:** the current one from July 2026, and the older ones with a handshake. The trial version had 49 lines, and MCP's own client libraries could use it: the current one (2.4.1) and an older one (1.12.0). With errors, progress and limits, I'd guess 250.
+- **Versions:** the current one from July 2026, and the older ones with a handshake. The trial version had 49 lines, and MCP's own client libraries could use it: the current one (2.4.1) and an older one (1.12.0). With errors, progress and limits, I'd guess 250. (The first stage alone has about 450, mostly for what clients can get wrong and for stopping a call.)
 - **One call at a time.** `status` waits until `run` is finished. That is simpler, and can change later. Others can still report things during a run, from the command line or another assistant.
 - **Long answers are cut off**, with a note that says so. Claude Code, for example, warns at 10,000 tokens. The state of our examples is at most 1,400 characters, but the history grows.
 

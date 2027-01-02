@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .assistant import Assistant
 from .commands import DEFAULT_TIMEOUT, load_handlers
 from .drafts import draft
 from .effects import Unsettled, report, resolve, run_with_handlers
@@ -209,6 +210,9 @@ def main() -> int:
     )
     about_server = "how to start the server, or its address, followed by a command that prints an access token"
     tools_cmd.add_argument("server", nargs=argparse.REMAINDER, metavar="SERVER ...", help=about_server)
+    sub.add_parser(
+        "mcp-server", help="let an assistant look at the state and make plans, over standard input and output"
+    )
     args, more = parser.parse_known_args()
     if more and ("given" not in args or any(text.startswith("-") for text in more)):
         parser.error(f"unrecognized arguments: {' '.join(more)}")
@@ -226,6 +230,10 @@ def main() -> int:
         source = args.spec.read_text()
         domain = parse(source)
         seed = json.loads((args.seed or seed_for(args.spec)).read_text())
+        if args.command == "mcp-server":
+            options = {"--spec": args.spec, "--db": args.db} | ({"--seed": args.seed} if args.seed else {})
+            Assistant(source, domain, seed, options, args.max_states).serve()
+            return 0
         objective = objective_from(args.objective, args.given) if "objective" in args else ""
         with Journal(args.db, source, domain, seed) as journal:
             revision, state = journal.snapshot()
