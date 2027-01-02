@@ -16,6 +16,7 @@ from typing import Any
 from .effects import Handler, RealSteps, Unsettled, check_handlers, real_steps, report
 from .language import Domain, DomainError, Field, Input, describe, require
 from .runtime import (
+    ADOPT,
     Action,
     Attempt,
     Conflict,
@@ -348,9 +349,16 @@ class Assistant:
         return None
 
     def history(self, journal: Journal, record: str | None = None) -> dict[str, Any]:
+        # Moving to another spec can change every record, too much to show. What was given and dropped says it all.
+        events = (
+            event | {"changes": [c for c in event["changes"] if c["id"] == record]}
+            if event["capability"] == ADOPT
+            else event
+            for event in journal.events()
+        )
         changes = [
             event
-            for event in journal.events()
+            for event in events
             if record is None or record in event["bindings"].values() or record in (c["id"] for c in event["changes"])
         ]
         attempts = [

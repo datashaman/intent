@@ -1,6 +1,6 @@
 # Design: changing the spec of an existing database
 
-**Status:** accepted, including the recommendations in [§7](#7-decisions). [§8](#8-building-and-testing-it) lists the stages. The first is built.
+**Status:** accepted, including the recommendations in [§7](#7-decisions). [§8](#8-building-and-testing-it) lists the stages. Both are built.
 
 A database belongs to one exact spec. Change anything, even a comment, and Intent refuses to open it. You then have to start a new database, and the history stays behind. I tried out what would happen without that check, with the real versions of this project's own specs and with changes made up for it.
 
@@ -48,7 +48,8 @@ Error: The records don't fit this spec yet:
 | has a new kind of record | It starts without any |
 | has a new field that may be empty | It is `null` everywhere |
 | has a new field that may not be empty | You give one value for all records, with `--give` |
-| no longer has a field or a kind of record | You agree to lose the values, with `--drop`, unless there are none |
+| no longer has a field | You agree to lose the values, with `--drop`, unless there are none |
+| no longer has a kind of record | The same. Also if all of them were removed, because their used IDs (§3) go too |
 | has a rule that is broken, or a value that doesn't fit | It is refused. Change the spec, or put things right under the old one first |
 
 - **A value that a real step returns can't be given.** As with inputs, a new field of that kind can only start as `null`, so nobody makes up a tracking number.
@@ -90,7 +91,7 @@ Intent only compares the spec when it opens the database. In the trial, a progra
 
 ## 6. What can still go wrong
 
-- **A new spec can ask for old work.** Add a field `invoiced`, give it `false` for all orders, and add an objective that every shipped order is invoiced. Then the next run sends an invoice for every order you ever shipped. That may be just what you want, or not at all. Intent can't tell, so the answer of `adopt` lists which objectives are not met under the new spec. Look at `plan` before you `run`.
+- **A new spec can ask for old work.** Add a field `invoiced`, give it `false` for all orders, and add an objective that every shipped order is invoiced. Then the next run sends an invoice for every order you ever shipped. That may be just what you want, or not at all. Intent can't tell, so the answer of `adopt` lists which objectives are not met under the new spec. (Not those about one record, such as `ship_order`.) Look at `plan` before you `run`.
 - **The same word can mean something else.** If `packed` now also means "checked by a second person", the old orders count as checked. No program can see that.
 - **Another name looks like something new.** Rename `tracking` to `number`, and Intent asks for `--drop Order.tracking`. Don't do it, or the numbers are gone from the state. They are still in the history.
 - **The handlers have to fit too.** They are checked when you run, as always.

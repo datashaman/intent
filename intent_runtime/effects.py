@@ -11,7 +11,7 @@ import math
 import os
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from io import FileIO
@@ -228,6 +228,12 @@ def between_steps(
             except StepOpen:
                 if real:  # nobody is working on that step any more, or we would still be waiting
                     raise
+
+
+def adopt(journal: Journal, give: Values | None = None, drop: Collection[str] = ()) -> bool:
+    """Let the database follow another spec (see ``Journal.adopt``), but not while a run with handlers is going on."""
+    with Lock(journal) if journal.has_real_steps() and not journal.belongs_here() else nullcontext():
+        return journal.adopt(give, drop)
 
 
 def resolve(journal: Journal, attempt_id: int, outcome: Outcome, returned: Values | None = None) -> None:

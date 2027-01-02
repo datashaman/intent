@@ -58,6 +58,7 @@ Without installing anything, `python3 -m intent_runtime` does the same as `inten
 | `intent analyse OBJECTIVE` | Say whether the objective needs planning at all, or is really a script |
 | `intent input NAME ...` | Report something from outside, such as a new order, if the spec has an [`input`](SPEC.md#38-input) for it. During a run, it waits for the current step |
 | `intent cleanup --unchanged-for DAYS` | Remove old records, if the spec has a [`cleanup`](SPEC.md#39-cleanup) for them. With `--dry-run`, it only says which. During a run, it waits for the current step |
+| `intent adopt` | Let an existing database follow its spec again after [a change to the spec](examples/README.md#changing-the-spec). If the records don't fit, nothing changes and it says what is missing |
 | `intent status` | Show the current state, and which objectives hold |
 | `intent events` | List every recorded change, with values before and after |
 | `intent attempts` | List real steps and what became of them |
@@ -70,7 +71,7 @@ These options go before the command:
 
 - `--spec FILE`: the domain. The default is `examples/fulfilment.intent`.
 - `--seed FILE`: the starting state. The default is the file next to the spec, such as `fulfilment.seed.json`. It is only used to create a new database.
-- `--db FILE`: the database, `intent.db` by default. It belongs to one exact spec, so any change to the spec needs a new database.
+- `--db FILE`: the database, `intent.db` by default. It belongs to one exact spec. After any change to that, even to a comment, move the database with `intent adopt`.
 
 ## Documentation
 
@@ -88,7 +89,7 @@ These options go before the command:
 | [docs/design-intent-as-mcp-server.md](docs/design-intent-as-mcp-server.md) | Why an assistant can use Intent the way it does, and how a trial with Claude went |
 | [docs/design-adding-records.md](docs/design-adding-records.md) | How new records come in while Intent is in use |
 | [docs/design-removing-records.md](docs/design-removing-records.md) | How old records are removed again |
-| [docs/design-changing-the-spec.md](docs/design-changing-the-spec.md) | How a database will move to a changed spec (not built yet) |
+| [docs/design-changing-the-spec.md](docs/design-changing-the-spec.md) | How a database moves to a changed spec |
 
 ## Limits
 

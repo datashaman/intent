@@ -13,7 +13,7 @@ from . import __version__
 from .assistant import Assistant
 from .commands import DEFAULT_TIMEOUT, load_handlers
 from .drafts import draft
-from .effects import Unsettled, between_steps, report, resolve, run_with_handlers
+from .effects import Unsettled, adopt, between_steps, report, resolve, run_with_handlers
 from .language import DomainError, Field, describe, parse, require
 from .mcp import NotCalled
 from .runtime import (
@@ -202,6 +202,13 @@ def main() -> int:
         "--unchanged-for", type=int, required=True, metavar="DAYS", help="only what has not changed for this many days"
     )
     cleanup_cmd.add_argument("--dry-run", action="store_true", help="only say what would be removed")
+    adopt_cmd = sub.add_parser("adopt", help="let an existing database follow this spec, which has changed since")
+    adopt_cmd.add_argument(
+        "--give", action="append", default=[], metavar="FIELD=VALUE", help="a new field, in all records: Order.note=x"
+    )
+    adopt_cmd.add_argument(
+        "--drop", action="append", default=[], metavar="NAME", help="what may be lost: Order.colour, or all of Order"
+    )
     sub.add_parser("status")
     sub.add_parser("events")
     sub.add_parser("attempts", help="list real steps, including one whose outcome is not known yet")
@@ -248,7 +255,11 @@ def main() -> int:
             Assistant(source, domain, seed, options, args.max_states, handlers, args.input).serve()
             return 0
         objective = objective_from(args.objective, args.given) if "objective" in args else ""
-        with Journal(args.db, source, domain, seed) as journal:
+        with Journal(args.db, source, domain, seed, any_spec=args.command == "adopt") as journal:
+            if args.command == "adopt":
+                fields = {f"{entity}.{name}": t for entity, spec in domain.entities.items() for name, t in spec.items()}
+                given = typed(named(args.give, "--give must look like Order.priority=0"), fields, "--give ")
+                adopted = adopt(journal, given, args.drop)
             revision, state = journal.snapshot()
             if isinstance(objective, Goal):
                 parameters = domain.objective_parameters.get(objective.name, {})
@@ -320,6 +331,13 @@ def main() -> int:
                 else:
                     removed = between_steps(journal, lambda: journal.clean_up(args.unchanged_for), waiting=say_waiting)
                 output = {"revision": journal.snapshot()[0], "dry_run": args.dry_run, "removed": removed}
+            elif args.command == "adopt":
+                unmet = [
+                    name
+                    for name in domain.objectives
+                    if name not in domain.objective_parameters and not achieved(domain, state, name)
+                ]
+                output = {"revision": revision, "adopted": adopted, "objectives_not_met": unmet}
             elif args.command == "attempts":
                 output = [asdict(attempt) | {"action": str(attempt.action)} for attempt in journal.attempts()]
             elif args.command == "resolve":

@@ -541,12 +541,12 @@ One such set is computed for each false part of the objective, in order, and the
 Live state is stored in SQLite:
 
 - `runtime_state`: a single row holding the specification hash, an integer **revision**, and the canonical state.
-- `events`: one row per committed transition, input or removed record — `revision`, event `name`, `capability`, `bindings` (JSON), `changes` (JSON change list) and `committed_at` (SQLite `CURRENT_TIMESTAMP`, UTC).
+- `events`: one row per committed transition, input, removed record or move to another specification — `revision`, event `name`, `capability`, `bindings` (JSON), `changes` (JSON change list) and `committed_at` (SQLite `CURRENT_TIMESTAMP`, UTC).
 
 Rules:
 
-- The specification hash is SHA-256 of the **exact source text**, so whitespace and comment edits count as a different specification.
-- On first open, the seed is validated and stored at revision `0`. On later opens the seed is ignored, and the stored hash MUST match the specification (otherwise `DomainError`). *New since v0.12:* it is compared again each time the state is read, so a program never goes on with the old specification if the database has got another one.
+- The specification hash is SHA-256 of the **exact source text**, so whitespace and comment edits count as a different specification. A database can be moved to one ([§9.2.3](#923-moving-to-another-specification)).
+- On first open, the seed is validated and stored at revision `0`. On later opens the seed is ignored, and the stored hash MUST match the specification (otherwise `DomainError`). *New in v0.13.* it is compared again each time the state is read, so a program never goes on with the old specification if the database has got another one.
 - `commit(action, expected_revision)` runs in one `BEGIN IMMEDIATE` transaction. It re-reads the state, requires its revision to equal `expected_revision` (otherwise `Conflict`), applies the action ([§8](#8-transitions)), and writes the new state at `revision + 1` together with its event. On any failure nothing is written. An action that returns a value is refused ([§3.7](#37-returned-values)).
 
 #### 9.2.1 Inputs
@@ -591,6 +591,31 @@ On any failure nothing is written. Like an input, a cleanup is accepted without 
 **During a run with handlers**, `intent cleanup` waits for its turn like an input ([§9.2.1](#921-inputs)), without a limit. In Python, `between_steps(journal, change)` from `intent_runtime.effects` does this for any `change`, such as `lambda: journal.clean_up(90)`. A handler MUST NOT clean up its own database. A dry run doesn't wait.
 
 **The ID of a removed record is never used again.** An input that needs the record, or would add a new one with that ID, is refused with `DomainError`, and so is `plan`, `run` or `analyse` on the command line for an objective about it. The message says when it was removed. An ID counts as used if an event ever changed a record of that entity with that ID, whatever the input or cleanup was called. Reporting an input again still works as in [§9.2.1](#921-inputs), because that only looks at the events.
+
+#### 9.2.3 Moving to another specification
+
+*New in v0.13.* `adopt(journal, give, drop)` from `intent_runtime.effects` lets an existing database follow another specification, with its history. The journal must be opened with `any_spec=True`, and can't be used before that. On the command line this is `intent adopt`, with the new file as `--spec`, and `--give FIELD=VALUE` and `--drop NAME` as often as needed. It looks at the records, and not at what changed in the text.
+
+It runs in one `BEGIN IMMEDIATE` transaction:
+
+1. If the database already follows this specification, nothing changes, whatever was given or dropped.
+2. While an attempt is open ([§9.4](#94-real-steps)) → `DomainError`, because settling it needs the old specification.
+3. The records are made to fit:
+
+| In the new specification | What happens |
+|---|---|
+| a new entity | It has no records |
+| a new field, in an entity that has records | It gets the value in `give`, or else `null`. If it is not nullable, a value MUST be given |
+| a field is gone | It MUST be in `drop`, as `Entity.field`, if any record has a value for it other than `null` |
+| an entity is gone | It MUST be in `drop`, by its name, if it has records, or if an event ever changed one |
+
+4. Everything that is missing is reported at once, as one `DomainError`. So is a `give` for a field that is not new, doesn't exist, has another type, or is returned by a capability ([§3.7](#37-returned-values)), and a `drop` of something that is still in the specification.
+5. The resulting state is validated ([§6.3](#63-state-validity)). Nothing is converted, so a changed type, or an enum constant that is gone, is an error if a record has such a value.
+6. The state and the new hash are written, together with one revision and one event. Its name is `SpecAdopted` and its `capability` is `intent adopt`, which no specification can have as a name. Its `bindings` hold both hashes (`from` and `to`), `give` and `drop`. Its change list has every value given or dropped. A new field that is `null` is not in it.
+
+On any failure nothing is written. **During a run with handlers** it is refused with `Busy`, and doesn't wait. A program that had the database open with the old specification gets an error the next time it reads the state. For a cleanup ([§9.2.2](#922-cleanups)), this event doesn't make a record recent.
+
+`intent adopt` prints the `revision`, whether the database was `adopted` just now, and `objectives_not_met`: the objectives without parameters that don't hold. The next run of one of those does real work for it, also for old records.
 
 ### 9.3 Running an objective
 
@@ -903,6 +928,7 @@ Out of scope for v0.12 (see also the [README](README.md#limits)): adding or remo
 | §4.2 | `test_implies_call_form_matches_infix_form` |
 | §3.8, §9.2.1 | `tests/test_inputs.py` |
 | §3.9, §9.2.2 | `tests/test_cleanups.py`, `tests/test_changed_specs.py` |
+| §9.2.3 | `tests/test_changed_specs.py` |
 | §3.5 | `OneRecordTests` in `tests/test_runtime.py` |
 | §5.1–§5.3 | `test_expressions_are_statically_typed`, `test_enum_constants_are_scoped_to_their_enum` |
 | §5.4 | `test_nullable_fields_require_a_guard` |

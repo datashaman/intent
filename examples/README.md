@@ -235,6 +235,41 @@ intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
 
 [SPEC §3.9](../SPEC.md#39-cleanup) has the exact rules for cleanups, and [§9.2.2](../SPEC.md#922-cleanups) those for running them.
 
+### Changing the spec
+
+A database belongs to one exact spec. Suppose each order should also have a priority. In `warehouse.intent`, add a field to `Order`:
+
+```text
+    priority: int
+```
+
+Now Intent refuses to open `warehouse.db`, because it doesn't know whether the old orders fit. Ask it to move the database to the new spec:
+
+```sh
+intent --spec examples/warehouse/warehouse.intent --db warehouse.db adopt
+```
+
+```text
+Error: The records don't fit this spec yet:
+- Order.priority is new and can't be empty: --give Order.priority=...
+```
+
+So say which value the orders get that are there already:
+
+```sh
+intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
+  adopt --give Order.priority=0
+```
+
+- **Look at `plan` before the next `run`.** A new objective can ask for work on old orders, such as an invoice for everything you ever shipped. The answer of `adopt` names the objectives that are not met now.
+- **A field or state with a new name looks like an old one that is gone.** Intent doesn't carry the values over. For a field, it only goes on if you agree to lose them, with `--drop`.
+- **Try it on a copy first** if you aren't sure. Copy `warehouse.db` while nothing is running.
+- **Not during a run.** If it is not clear whether a step was done, settle that first, with the old spec.
+
+To go on with this walkthrough, take the field out again, and run `adopt --drop Order.priority`.
+
+[SPEC §9.2.3](../SPEC.md#923-moving-to-another-specification) has the exact rules.
+
 ### Using a value later
 
 Suppose the products have to be recalled. The courier knows nothing about orders, only about tracking numbers. Intent recorded those, and passes them on:

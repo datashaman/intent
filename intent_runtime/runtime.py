@@ -40,6 +40,8 @@ from .language import (
 )
 from .solver import Unsupported, finished_state
 
+ADOPT = "intent adopt"  # in the history, where a capability has its name; no name in a spec has a space
+
 Values = Mapping[str, Any]  # what a real step returned, such as {"order.tracking": "1Z999"}
 
 
@@ -312,6 +314,69 @@ def remove_old(
             ]
             removals.append((cap, bindings, changes))
     return removals
+
+
+def fitted(
+    domain: Domain, state: State, give: Values, drop: Collection[str], used: Collection[str]
+) -> tuple[State, list[dict[str, Any]]]:
+    """The records of a state from another spec, made to fit this one, and what that gives and drops. ``used`` are the
+    kinds of records that are gone from the spec, if there ever were any. Anything lost or made up has to be in
+    ``drop`` or ``give``."""
+    for name, value in give.items():
+        entity, _, field = name.partition(".")
+        spec = domain.entities.get(entity, {}).get(field)
+        require(spec is not None, f"{name} cannot be given, because it is not in the spec")
+        require((entity, field) not in Checker(domain).returned, f"{name} cannot be given: only a real step returns it")
+        require(
+            not any(field in record for record in state.get(entity, {}).values()),
+            f"{name} cannot be given, because it is not new",
+        )
+        require(has_type(spec, value), f"{name} must be {describe(spec)}, not {value!r}")
+    for name in drop:
+        entity, dot, field = name.partition(".")
+        in_spec = entity in domain.entities and (not dot or field in domain.entities[entity])
+        require(not in_spec, f"{name} cannot be dropped, because it is still in the spec")
+
+    missing, changes = [], []
+    for entity in [entity for entity in state if entity not in domain.entities]:
+        if entity in used and entity not in drop:
+            missing.append(f"{entity} is gone, with {len(state[entity])} records and all IDs used: --drop {entity}")
+        changes += [
+            {"entity": entity, "id": record_id, "field": name, "before": value, "after": None}
+            for record_id, record in state[entity].items()
+            for name, value in record.items()
+        ]
+    result: State = {entity: {} for entity in domain.entities}
+    for entity, fields in domain.entities.items():
+        records = state.get(entity, {})
+        old = next(iter(records.values()), fields)  # all records of a kind have the same fields
+        for name in [name for name in old if name not in fields]:
+            lost = [
+                {"entity": entity, "id": record_id, "field": name, "before": record[name], "after": None}
+                for record_id, record in records.items()
+                if record[name] is not None
+            ]
+            if lost and f"{entity}.{name}" not in drop:
+                missing.append(f"{entity}.{name} is gone, and {len(lost)} records have it: --drop {entity}.{name}")
+            changes += lost
+        new = {name: give.get(f"{entity}.{name}") for name in fields if name not in old}
+        for name, value in new.items():
+            if value is None and not fields[name].nullable:
+                missing.append(f"{entity}.{name} is new and can't be empty: --give {entity}.{name}=...")
+        changes += [
+            {"entity": entity, "id": record_id, "field": name, "before": None, "after": value}
+            for record_id in records
+            for name, value in new.items()
+            if value is not None
+        ]
+        for record_id, record in records.items():
+            result[entity][record_id] = {name: new[name] if name in new else record[name] for name in fields}
+    require(not missing, "The records don't fit this spec yet:" + "".join(f"\n- {line}" for line in missing))
+    try:
+        validate_state(domain, result)
+    except DomainError as exc:
+        raise type(exc)(f"The records don't fit this spec. {exc}") from exc
+    return result, changes
 
 
 def unmet(domain: Domain, state: State) -> set[tuple[str, int, tuple]]:
@@ -771,15 +836,20 @@ ATTEMPTS_SCHEMA = (
 class Journal:
     """Stores a snapshot and an append-only event per committed transition or input."""
 
-    def __init__(self, filename: str | Path, specification: str, domain: Domain, seed: State):
+    def __init__(
+        self, filename: str | Path, specification: str, domain: Domain, seed: State, *, any_spec: bool = False
+    ):
+        """With ``any_spec``, it opens a database that exists and may belong to another spec. Nothing can then be read
+        or changed before ``adopt``."""
+        require(not any_spec or Path(filename).exists(), f"There is no database {filename}")
         self.connection = sqlite3.connect(filename, isolation_level=None)
         try:
-            self._initialise(specification, domain, seed)
+            self._initialise(specification, domain, seed, any_spec)
         except BaseException:
             self.connection.close()
             raise
 
-    def _initialise(self, specification: str, domain: Domain, seed: State) -> None:
+    def _initialise(self, specification: str, domain: Domain, seed: State, any_spec: bool) -> None:
         self.domain = domain
         self.digest = digest = hashlib.sha256(specification.encode()).hexdigest()
         self.connection.executescript("""
@@ -800,7 +870,10 @@ class Journal:
                 validate_state(domain, seed)
                 self.connection.execute("INSERT INTO runtime_state VALUES(1, ?, 0, ?)", (digest, canonical(seed)))
             else:
-                require(row[0] == digest, "Database belongs to a different specification; use a new database")
+                require(
+                    any_spec or row[0] == digest,
+                    "Database belongs to a different specification. To let it follow this one, use `intent adopt`",
+                )
 
     @contextmanager
     def _transaction(self):
@@ -822,6 +895,42 @@ class Journal:
             digest == self.digest, "The database follows another spec since it was opened here; start again with that"
         )
         return revision, json.loads(state)
+
+    def belongs_here(self) -> bool:
+        """Whether the database follows the spec that this journal was opened with."""
+        return self.connection.execute("SELECT spec_hash FROM runtime_state").fetchone()[0] == self.digest
+
+    def adopt(self, give: Values | None = None, drop: Collection[str] = ()) -> bool:
+        """Let the database follow the spec of this journal, which was opened with ``any_spec``. ``give`` has one value
+        for all records for a new field, such as ``{"Order.priority": 0}``, and ``drop`` the fields and kinds of
+        records that may be lost. Returns whether anything changed: not if it follows this spec already. Use
+        effects.adopt instead, which also makes sure that no run is going on."""
+        give = give or {}
+        with self._transaction():
+            if self.belongs_here():
+                return False
+            attempt = self.open_attempt()
+            require(
+                attempt is None,
+                attempt
+                and f"The database keeps its spec, because it is not known yet whether attempt {attempt.id}, "
+                f"{attempt.action}, was done. Settle that first, with the old spec",
+            )
+            old, revision, text = self.connection.execute(
+                "SELECT spec_hash, revision, state FROM runtime_state"
+            ).fetchone()
+            state = json.loads(text)
+            # Also if they are all removed by now: a dropped kind of record takes its used IDs with it.
+            used = {
+                entity
+                for entity in state.keys() - self.domain.entities.keys()
+                if state[entity] or self._events("instr(changes, ?)", json.dumps({"entity": entity})[1:-1])
+            }
+            state, changes = fitted(self.domain, state, give, drop, used)
+            bindings = {"from": old, "to": self.digest, "give": dict(give), "drop": sorted(drop)}
+            self.connection.execute("UPDATE runtime_state SET spec_hash=?", (self.digest,))
+            self._write(revision + 1, state, "SpecAdopted", ADOPT, bindings, changes)
+        return True
 
     def _check_revision(self, expected_revision: int) -> State:
         revision, state = self.snapshot()
@@ -925,7 +1034,8 @@ class Journal:
             query = "SELECT 1 FROM events WHERE committed_at <= datetime('now', ?)"
             if self.connection.execute(query, (before,)).fetchone() is None:
                 return removed
-            later = self._events("committed_at > datetime('now', ?)", before)
+            # Filling in a new field for all records doesn't make them recent.
+            later = self._events("committed_at > datetime('now', ?) AND capability != ?", before, ADOPT)
             recent = {(change["entity"], change["id"]) for event in later for change in event["changes"]}
             to_do = unmet(self.domain, state)
             removals = remove_old(self.domain, state, recent)
