@@ -546,7 +546,7 @@ Live state is stored in SQLite:
 Rules:
 
 - The specification hash is SHA-256 of the **exact source text**, so whitespace and comment edits count as a different specification.
-- On first open, the seed is validated and stored at revision `0`. On later opens the seed is ignored, and the stored hash MUST match the specification (otherwise `DomainError`).
+- On first open, the seed is validated and stored at revision `0`. On later opens the seed is ignored, and the stored hash MUST match the specification (otherwise `DomainError`). *New since v0.12:* it is compared again each time the state is read, so a program never goes on with the old specification if the database has got another one.
 - `commit(action, expected_revision)` runs in one `BEGIN IMMEDIATE` transaction. It re-reads the state, requires its revision to equal `expected_revision` (otherwise `Conflict`), applies the action ([§8](#8-transitions)), and writes the new state at `revision + 1` together with its event. On any failure nothing is written. An action that returns a value is refused ([§3.7](#37-returned-values)).
 
 #### 9.2.1 Inputs
@@ -555,7 +555,7 @@ Rules:
 
 It runs in one `BEGIN IMMEDIATE` transaction:
 
-1. If an event of the same input has the same ID for the new record, the input was **reported before**. If all IDs and given values are the same as in that event, nothing changes and the result is that event. Otherwise → `DomainError`. The values the record has now don't matter.
+1. If the first event that changed a record of this entity with the ID of the new record is of the same input, and added it, the input was **reported before**. If all IDs and given values are the same as in that event, nothing changes and the result is that event. Otherwise → `DomainError`. The values the record has now don't matter.
 2. The ID of the new record MUST NOT exist in its entity, and the other IDs MUST exist. Otherwise → `DomainError`.
 3. The `requires` and `set` clauses are evaluated as in [§8](#8-transitions), and the resulting state is validated.
 4. While an attempt is open ([§9.4](#94-real-steps)), the input is refused with `StepOpen`.
@@ -590,7 +590,7 @@ On any failure nothing is written. Like an input, a cleanup is accepted without 
 
 **During a run with handlers**, `intent cleanup` waits for its turn like an input ([§9.2.1](#921-inputs)), without a limit. In Python, `between_steps(journal, change)` from `intent_runtime.effects` does this for any `change`, such as `lambda: journal.clean_up(90)`. A handler MUST NOT clean up its own database. A dry run doesn't wait.
 
-**The ID of a removed record is never used again.** An input that needs the record, or would add a new one with that ID, is refused with `DomainError`, and so is `plan`, `run` or `analyse` on the command line for an objective about it. The message says when it was removed. Reporting an input again still works as in [§9.2.1](#921-inputs), because that only looks at the events.
+**The ID of a removed record is never used again.** An input that needs the record, or would add a new one with that ID, is refused with `DomainError`, and so is `plan`, `run` or `analyse` on the command line for an objective about it. The message says when it was removed. An ID counts as used if an event ever changed a record of that entity with that ID, whatever the input or cleanup was called. Reporting an input again still works as in [§9.2.1](#921-inputs), because that only looks at the events.
 
 ### 9.3 Running an objective
 
@@ -891,7 +891,7 @@ Out of scope for v0.12 (see also the [README](README.md#limits)): adding or remo
 
 ## 11. Conformance
 
-`tests/test_runtime.py`, `tests/test_inputs.py`, `tests/test_cleanups.py`, `tests/test_effects.py`, `tests/test_commands.py` and `tests/test_assistant.py` are the executable conformance suite for the behaviour above. Notable cases:
+`tests/test_runtime.py`, `tests/test_inputs.py`, `tests/test_cleanups.py`, `tests/test_changed_specs.py`, `tests/test_effects.py`, `tests/test_commands.py` and `tests/test_assistant.py` are the executable conformance suite for the behaviour above. Notable cases:
 
 | Section | Test |
 |---|---|
@@ -902,7 +902,7 @@ Out of scope for v0.12 (see also the [README](README.md#limits)): adding or remo
 | §4.1, §5 | `test_parser_resolves_unknown_bindings_and_disallows_code_execution`, `test_errors_report_the_offending_line` |
 | §4.2 | `test_implies_call_form_matches_infix_form` |
 | §3.8, §9.2.1 | `tests/test_inputs.py` |
-| §3.9, §9.2.2 | `tests/test_cleanups.py` |
+| §3.9, §9.2.2 | `tests/test_cleanups.py`, `tests/test_changed_specs.py` |
 | §3.5 | `OneRecordTests` in `tests/test_runtime.py` |
 | §5.1–§5.3 | `test_expressions_are_statically_typed`, `test_enum_constants_are_scoped_to_their_enum` |
 | §5.4 | `test_nullable_fields_require_a_guard` |

@@ -781,7 +781,7 @@ class Journal:
 
     def _initialise(self, specification: str, domain: Domain, seed: State) -> None:
         self.domain = domain
-        digest = hashlib.sha256(specification.encode()).hexdigest()
+        self.digest = digest = hashlib.sha256(specification.encode()).hexdigest()
         self.connection.executescript("""
             CREATE TABLE IF NOT EXISTS runtime_state (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -815,9 +815,12 @@ class Journal:
             raise
 
     def snapshot(self) -> tuple[int, State]:
-        revision, state = self.connection.execute(
-            "SELECT revision, state FROM runtime_state WHERE singleton=1"
+        digest, revision, state = self.connection.execute(
+            "SELECT spec_hash, revision, state FROM runtime_state WHERE singleton=1"
         ).fetchone()
+        require(
+            digest == self.digest, "The database follows another spec since it was opened here; start again with that"
+        )
         return revision, json.loads(state)
 
     def _check_revision(self, expected_revision: int) -> State:
@@ -877,35 +880,36 @@ class Journal:
         """The event of this input with the same new record, if there is one. It must have had the same values.
         That is not what the record holds now, which may have changed since."""
         entity, new_id = source.parameters[source.new], bindings[source.new]
-        event = self._event_about(source, source.new, new_id)
-        if event is not None:
-            before = event["bindings"] | {
-                f"{source.new}.{change['field']}": change["after"]
-                for change in event["changes"]
-                if (change["entity"], change["id"]) == (entity, new_id)
-            }
-            now = {**bindings, **values}
-            different = [f"{k} was {before[k]!r} and is now {v!r}" for k, v in now.items() if before[k] != v]
-            require(not different, f"{entity} {new_id} was reported before, but {', '.join(different)}")
+        event = next(iter(self._events_about(entity, new_id)), None)
+        if event is None or event["capability"] != source.name or event["bindings"].get(source.new) != new_id:
+            return None
+        before = event["bindings"] | {
+            f"{source.new}.{change['field']}": change["after"]
+            for change in event["changes"]
+            if (change["entity"], change["id"]) == (entity, new_id)
+        }
+        now = {**bindings, **values}
+        # The spec may have got more fields since, so what is not there counts as null.
+        different = [f"{k} was {before.get(k)!r} and is now {v!r}" for k, v in now.items() if before.get(k) != v]
+        require(not different, f"{entity} {new_id} was reported before, but {', '.join(different)}")
         return event
 
-    def _event_about(self, cap: Capability, alias: str, record_id: str) -> dict[str, Any] | None:
-        """The first event of ``cap`` in which ``alias`` was this record."""
-        # The text of the ID narrows it down without reading the whole history. It could be another record's ID too.
-        events = self._events("capability = ? AND instr(bindings, ?)", cap.name, json.dumps(record_id))
-        return next((event for event in events if event["bindings"][alias] == record_id), None)
+    def _events_about(self, entity: str, record_id: str) -> list[dict[str, Any]]:
+        """The events that changed this record. This doesn't use the names of inputs and cleanups, which may not be
+        the same any more in a changed spec."""
+        # Changes are stored with these two first, and quotes inside a value are escaped, so this finds nothing else.
+        return self._events("instr(changes, ?)", json.dumps({"entity": entity, "id": record_id})[1:-1])
 
     def require_not_removed(self, state: State, parameters: Mapping[str, str], bindings: Mapping[str, str]) -> None:
-        """Say so if a record is not there because it was cleaned up. Its ID can't be used for a new one either, or
-        old work that is reported again would be done again."""
+        """Say so if a record is not there any more. Its ID can't be used for a new one either, or old work that is
+        reported again would be done again."""
         for alias, record_id in bindings.items():
             entity = parameters.get(alias)
-            for cap in self.domain.cleanups.values():
-                if cap.parameters[cap.old] != entity or record_id in state[entity]:
-                    continue
-                event = self._event_about(cap, cap.old, record_id)
-                when = event and f"at {event['committed_at']} UTC (revision {event['revision']})"
-                require(event is None, f"{entity} {record_id} was removed {when}, and its ID can't be used again")
+            if entity is None or record_id in state[entity]:
+                continue
+            if events := self._events_about(entity, record_id):
+                when = f"{events[-1]['committed_at']} UTC (revision {events[-1]['revision']})"
+                raise DomainError(f"{entity} {record_id} was removed at {when}, and its ID can't be used again")
 
     def clean_up(self, unchanged_for: int, dry_run: bool = False) -> dict[str, list[str]]:
         """Remove what the cleanups of the spec allow, if it has not changed for this many days. Gives the IDs for each

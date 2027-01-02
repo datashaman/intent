@@ -1,6 +1,6 @@
 # Design: changing the spec of an existing database
 
-**Status:** accepted, including the recommendations in [§7](#7-decisions). [§8](#8-building-and-testing-it) lists the stages. None is built yet.
+**Status:** accepted, including the recommendations in [§7](#7-decisions). [§8](#8-building-and-testing-it) lists the stages. The first is built.
 
 A database belongs to one exact spec. Change anything, even a comment, and Intent refuses to open it. You then have to start a new database, and the history stays behind. I tried out what would happen without that check, with the real versions of this project's own specs and with changes made up for it.
 

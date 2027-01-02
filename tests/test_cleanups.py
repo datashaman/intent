@@ -265,14 +265,16 @@ objective all_sent:
 
     def test_an_id_is_not_used_again(self):
         journal = self.finished()
+        self.age(journal, 5)
         journal.clean_up(0)
+        when = journal.events()[-1]["committed_at"]
         before = journal.snapshot()
         self.assertFalse(journal.take_in(*RECEIVE)[1])  # the same report is still the same
         self.assertFalse(journal.take_in(*PAY)[1])
         gift = {"payment": "Q", "order": "D"}
         for message, again in (
             ("Order D was reported before, but", ("receive", {"order": "D"}, {**RECEIVE[2], "order.quantity": 5})),
-            ("Order D was removed at", ("pay", gift, {"payment.amount": 1})),
+            (f"Order D was removed at {when} UTC", ("pay", gift, {"payment.amount": 1})),
         ):
             with self.subTest(message), self.assertRaisesRegex(DomainError, message):
                 journal.take_in(*again)
