@@ -12,7 +12,7 @@ import sqlite3
 import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -756,8 +756,9 @@ class Journal:
             yield
             self.connection.execute("COMMIT")
         except BaseException:
-            if self.connection.in_transaction:  # SQLite ends it by itself on some errors, such as a full disk
-                self.connection.execute("ROLLBACK")
+            with suppress(sqlite3.ProgrammingError):  # it may be closed already, if this is cleaned up late
+                if self.connection.in_transaction:  # SQLite ends it by itself on some errors, such as a full disk
+                    self.connection.execute("ROLLBACK")
             raise
 
     def snapshot(self) -> tuple[int, State]:

@@ -3,19 +3,22 @@ import json
 import random
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import warnings
 from pathlib import Path
+from unittest import mock
 
-from intent_runtime.assistant import LIMIT
-from intent_runtime.effects import Handler, Unsettled, run_with_handlers
+from intent_runtime.assistant import LIMIT, Assistant
+from intent_runtime.effects import Handler, NotDone, Unsettled, real_steps, run_with_handlers
 from intent_runtime.language import parse
 from intent_runtime.mcp import OLD_VERSIONS, VERSION, Server, ToolError, text
-from intent_runtime.runtime import Journal
-from intent_runtime.serving import Request, Serving, Stopped
+from intent_runtime.runtime import Journal, Outcome, actions
+from intent_runtime.serving import Progress, Refused, Request, Serving, Stopped, Tool
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "examples" / "warehouse" / "warehouse.intent"
@@ -32,6 +35,7 @@ class AssistantCase(unittest.TestCase):
         self.spec, self.seed = SPEC, SPEC.with_name("warehouse.seed.json")
         self.source = SPEC.read_text()
         self.domain = parse(self.source)
+        self.server, self.options = None, ()
 
     def orders(self, number):
         """Start with this many new orders, which all fit in both warehouses."""
@@ -49,17 +53,9 @@ class AssistantCase(unittest.TestCase):
         self.addCleanup(journal.close)
         return journal
 
-
-class ToolTests(AssistantCase):
-    """What the tools say, through our own client."""
-
-    def setUp(self):
-        super().setUp()
-        self.server = None
-
     def ask(self, tool, **arguments):
         if self.server is None:
-            self.server = self.enterContext(Server(self.arguments("mcp-server"), ROOT))
+            self.server = self.enterContext(Server(self.arguments("mcp-server", *self.options), ROOT))
         return text(self.server.call(tool, arguments))
 
     def json(self, tool, **arguments):
@@ -68,6 +64,10 @@ class ToolTests(AssistantCase):
     def refused(self, message, tool, **arguments):
         with self.assertRaisesRegex(ToolError, message):
             self.ask(tool, **arguments)
+
+
+class ToolTests(AssistantCase):
+    """What the tools that only look say, through our own client."""
 
     def test_the_tools(self):
         self.ask("rules")
@@ -225,8 +225,8 @@ class ToolTests(AssistantCase):
         self.assertEqual([tool["name"] for tool in self.server.tools()], ["status", "rules", "history"])
 
 
-class ProtocolTests(AssistantCase):
-    """Messages that our own client never sends."""
+class RawCase(AssistantCase):
+    """For messages that our own client never sends."""
 
     def start(self, *args, **options):
         process = subprocess.Popen(
@@ -263,6 +263,8 @@ class ProtocolTests(AssistantCase):
         self.assertEqual(answer["jsonrpc"], "2.0")
         return answer
 
+
+class ProtocolTests(RawCase):
     def test_the_current_version(self):
         self.start()
         self.send("server/discover", "a")
@@ -437,6 +439,735 @@ class ProtocolTests(AssistantCase):
                 self.assertEqual((self.process.wait(10), self.process.stdout.read()), (1, b""))
                 self.assertIn(message, self.process.stderr.read())
                 setattr(self, file, before)
+
+
+WORK = """
+import json, os, signal, sys, time
+from pathlib import Path
+
+step, ledger = json.load(sys.stdin), Path("ledger")
+name = step["capability"] + "(" + ", ".join(f"{k}={v}" for k, v in step["bindings"].items()) + ")"
+done = [line.split(" ", 1) for line in ledger.read_text().splitlines()] if ledger.exists() else []
+if sys.argv[1:] == ["check"]:
+    if step["key"] not in [key for key, _ in done]:
+        sys.exit(print("not-done"))
+    print("done", end=" ")
+else:
+    trouble = json.loads(Path("trouble").read_text()).get(name)
+    Path("busy").write_text(name)
+    if trouble == "refused":
+        sys.exit("the door is closed")
+    if trouble == "slow":
+        time.sleep(2)
+    while trouble == "waits" and not Path("go").exists():
+        time.sleep(0.01)
+    with ledger.open("a") as file:
+        file.write(f"{step['key']} {name}\\n")
+    if trouble == "lost":
+        print("the line went dead", file=sys.stderr, flush=True)
+        os.kill(os.getpid(), signal.SIGKILL)
+if step["returns"]:
+    print(json.dumps({"order.tracking": "T-" + step["key"]}))
+"""
+
+
+class RealCase(AssistantCase):
+    """With commands that note what they did in a ledger."""
+
+    def setUp(self):
+        super().setUp()
+        (self.directory / "work.py").write_text(WORK)
+        self.trouble()
+        self.handlers()
+
+    def handlers(self, check=True, **settings):
+        work = [sys.executable, "-S", "work.py"]
+        settings = {"command": work, "failure": "not-done"} | ({"check": [*work, "check"]} if check else {}) | settings
+        lines = "".join(f"{name} = {json.dumps(value)}\n" for name, value in settings.items())
+        file = self.directory / "handlers.toml"
+        file.write_text("".join(f"[{name}]\n{lines}" for name in self.domain.capabilities))
+        self.options = "--handlers", str(file)
+
+    def trouble(self, **steps):
+        """Such as refused="ship(order=D)"."""
+        new = self.directory / "trouble.new"
+        new.write_text(json.dumps({step: kind for kind, step in steps.items()}))
+        new.replace(self.directory / "trouble")
+
+    def ledger(self):
+        file = self.directory / "ledger"
+        return [line.split(" ", 1)[1] for line in file.read_text().splitlines()] if file.exists() else []
+
+    def go(self):
+        """Let a step that waits finish."""
+        (self.directory / "go").touch()
+
+    def wait_for(self, step):
+        busy, deadline = self.directory / "busy", time.monotonic() + 20
+        while not busy.exists() or busy.read_text() != step:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
+    def plan(self, objective="fulfil_orders", **arguments):
+        return self.json("plan", objective=objective, **arguments)
+
+
+NORTH, SOUTH = "reserve(order=A-small, stock=north)", "reserve(order=A-small, stock=south)"
+SHIP_A = {"objective": "ship_order", "records": {"order": "A-small"}}
+
+
+class RunTests(RealCase):
+    def test_what_is_offered(self):
+        found = {}
+        for options in ((), self.options, ("--input", "pay"), (*self.options, "--input", "pay", "--input", "receive")):
+            with Server(self.arguments("mcp-server", *options), ROOT) as server:
+                found[options] = {tool["name"]: tool for tool in server.tools()}
+        names = [list(tools)[4:] for tools in found.values()]
+        self.assertEqual(names, [[], ["run"], ["input_pay"], ["run", "input_pay", "input_receive"]])
+        tools = list(found.values())[-1]
+        hints = {name: tool["annotations"].get("readOnlyHint") for name, tool in tools.items()}
+        self.assertEqual([name for name, hint in hints.items() if hint is False], names[-1])
+        self.assertTrue(tools["run"]["annotations"]["destructiveHint"])
+        # What a plan says is what a run needs.
+        self.json("status")
+        proposed = self.plan(**SHIP_A, without=[NORTH])
+        self.assertEqual(set(proposed), set(tools["run"]["inputSchema"]["properties"]))
+
+    def test_mistakes_are_reported_at_the_start(self):
+        file = self.directory / "wrong.toml"
+        for content, options, message in (
+            ("", ("--handlers", file), b"Error: No handler for: cancel"),
+            ("[", ("--handlers", file), b"wrong.toml: "),
+            ("", ("--handlers", self.directory / "none.toml"), b"No such file"),
+            ("", ("--input", "recieve"), b"Error: Unknown input: recieve. The spec has: receive, pay, deliver"),
+        ):
+            with self.subTest(message):
+                file.write_text(content)
+                done = subprocess.run(
+                    self.arguments("mcp-server", *map(str, options)),
+                    cwd=ROOT,
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual((done.returncode, done.stdout), (1, b""))
+                self.assertIn(message, done.stderr)
+
+    def test_a_plan_is_carried_out(self):
+        proposed = self.plan()
+        self.assertEqual(self.ledger(), [])
+        found = self.json("run", **proposed)
+        self.assertEqual(found, {"done": proposed["steps"], "revision": 6, "achieved": True})
+        self.assertEqual(self.ledger(), proposed["steps"])
+        order = self.json("status", record="A-small")["state"]["Order"]["A-small"]
+        self.assertRegex(order["tracking"], "^T-")
+        found = self.json("run", **proposed)  # again
+        self.assertEqual(found, {"done": [], "revision": 6, "achieved": True})
+        self.assertEqual(len(self.ledger()), 6)
+
+    def test_only_the_plan_as_it_is_now(self):
+        proposed = self.plan()
+        steps = proposed["steps"]
+        for different in (
+            {"revision": 1},
+            {"steps": steps[:-1]},
+            {"steps": [*steps, "cancel(order=A-small)"]},
+            {"steps": [steps[1], steps[0], *steps[2:]]},
+            {"steps": []},
+            {"without": [steps[0]]},
+            SHIP_A,
+        ):
+            with self.subTest(different):
+                found = self.json("run", **proposed | different)
+                self.assertEqual((found["done"], found["achieved"]), ([], False))
+                self.assertIn("Nothing was done", found["why_stopped"])
+                arguments = {name: value for name, value in different.items() if name not in ("revision", "steps")}
+                self.assertEqual(found["new_plan"], self.plan(**arguments))
+        journal = self.journal()
+        journal.take_in("deliver", {"delivery": "T", "stock": "south"}, {"delivery.quantity": 3})
+        self.assertEqual(self.json("run", **proposed)["new_plan"]["revision"], 1)
+        self.assertEqual((self.ledger(), journal.attempts()), ([], []))
+
+    def test_wrong_arguments(self):
+        proposed = self.plan()
+        for different, message in (
+            ({"revision": "0"}, "revision must be of type integer, not"),
+            ({"steps": "x"}, "steps must be of type array"),
+            ({"steps": ["x", 1]}, "steps.1 must be of type string, not 1"),
+            ({"without": ["reserve(order=Z, stock=north)"]}, "There is no step reserve"),
+            ({"unsettled": {}}, "Unknown argument: unsettled"),
+            ({"records": {"order": "A-small"}}, "fulfil_orders has no parameter order"),
+        ):
+            with self.subTest(message):
+                self.refused(message, "run", **proposed | different)
+        del proposed["steps"]
+        self.refused("Missing argument: steps", "run", **proposed)
+        self.assertEqual(self.ledger(), [])
+
+    def test_a_failed_step_needs_a_new_plan(self):
+        self.trouble(refused=NORTH)
+        found = self.json("run", **self.plan(**SHIP_A))
+        self.assertEqual((found["done"], found["revision"]), ([], 0))
+        self.assertEqual(found["why_stopped"], f"{NORTH} was not done: exit code 1: the door is closed")
+        proposed = found["new_plan"]
+        self.assertEqual(proposed["without"], [NORTH])
+        self.assertEqual(proposed["steps"][0], SOUTH)
+        self.assertEqual(proposed, self.plan(**SHIP_A, without=[NORTH]))
+        self.assertEqual(self.ledger(), [])  # it did not go that way by itself
+
+        self.trouble(refused="ship(order=A-small)")
+        found = self.json("run", **proposed)
+        self.assertEqual(found["done"], [SOUTH, "pack(order=A-small)"])
+        self.assertRegex(found["no_new_plan"], "^No legal plan")
+        self.trouble()
+        proposed = self.plan(**SHIP_A)  # without anything left out, it can be tried again
+        self.assertEqual(self.json("run", **proposed)["done"], ["ship(order=A-small)"])
+        self.assertEqual(len(self.ledger()), 3)
+
+    def test_retries_are_part_of_a_step(self):
+        self.handlers(retries=1)
+        self.trouble(refused=NORTH)
+        proposed = self.plan(**SHIP_A)
+        self.start_call("run", **proposed)
+        self.wait_for(NORTH)
+        self.trouble()
+        self.assertEqual(self.finished()["done"], proposed["steps"])
+
+    def start_call(self, tool, **arguments):
+        self.process = subprocess.Popen(
+            [sys.executable, "-c", CALL, json.dumps([tool, arguments, self.arguments("mcp-server", *self.options)])],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+        )
+        self.addCleanup(self.process.stdout.close)
+        self.addCleanup(self.process.wait)
+        self.addCleanup(self.go)
+
+    def finished(self):
+        return json.loads(self.process.communicate(timeout=30)[0])
+
+    def comes_in(self, *args):
+        """Report something while a step is going on, and let that finish once the report is waiting for it."""
+        command = self.arguments("input", *args)
+        with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
+            self.assertEqual(process.stderr.readline(), b"Waiting for a real step\n")
+            self.go()
+        self.assertEqual(process.returncode, 0)
+
+    def test_something_comes_in_during_a_run(self):
+        pay = "pay", "payment=P", "order=C-unpaid"
+        deliver = "deliver", "delivery=T", "stock=south", "delivery.quantity=3"
+        first, last = "ship(order=A-small)", "ship(order=B-large)"
+        for slow, what, why in (
+            (first, deliver, None),  # the remaining steps are still the same
+            (first, pay, "Something came in from outside, and the remaining steps are not the same any more"),
+            (last, pay, "All steps were done, but something else came in, so there is more to do"),
+        ):
+            with self.subTest(slow=slow, what=what[0]):
+                self.db = self.directory / f"{slow}{what[0]}.db"
+                for name in ("ledger", "go"):
+                    (self.directory / name).unlink(missing_ok=True)
+                self.trouble(waits=slow)
+                with Server(self.arguments("mcp-server"), ROOT) as server:
+                    proposed = json.loads(text(server.call("plan", {"objective": "fulfil_orders"})))
+                self.start_call("run", **proposed)
+                self.wait_for(slow)
+                self.comes_in(*what)
+                found = self.finished()
+                self.assertEqual((found["achieved"], found.get("why_stopped")), (why is None, why))
+                self.assertEqual(found["done"], self.ledger())
+                self.assertEqual(found["done"], proposed["steps"][: len(found["done"])])
+                if why:
+                    steps = found["new_plan"]["steps"]
+                    self.assertEqual(len(found["done"]) + len(steps), 9)
+                    self.assertIn("ship(order=C-unpaid)", steps)
+                else:
+                    self.assertEqual(len(found["done"]), 6)
+
+    def test_what_is_left_out_stays_out_if_something_comes_in(self):
+        proposed = self.plan(**SHIP_A, without=[NORTH])
+        self.trouble(waits=SOUTH)
+        self.start_call("run", **proposed)
+        self.wait_for(SOUTH)
+        self.comes_in("deliver", "delivery=T", "stock=south", "delivery.quantity=3")
+        self.assertEqual(self.finished()["done"], proposed["steps"])
+
+        # Now while a step is tried again, so that it is still to be done.
+        (self.directory / "go").unlink()
+        self.handlers(retries=1)
+        orders = {"objective": "ship_order", "records": {"order": "B-large"}}
+        first = "reserve(order=B-large, stock=south)"
+        proposed = self.plan(**orders, without=["reserve(order=B-large, stock=north)"])
+        self.assertEqual(proposed["steps"][0], first)
+        self.trouble(refused=first)
+        self.start_call("run", **proposed)
+        self.wait_for(first)
+        self.trouble()
+        subprocess.run(
+            self.arguments("input", "deliver", "delivery=U", "stock=north", "delivery.quantity=1"),
+            cwd=ROOT,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        found = self.finished()
+        self.assertEqual((found["done"], found["achieved"]), (proposed["steps"], True))
+        self.assertEqual(self.journal().events()[-4]["event"], "GoodsDelivered")
+
+    def test_the_objective_is_met_from_outside(self):
+        """Then there is nothing left to do, and that is fine."""
+        self.spec = self.directory / "d.intent"
+        self.spec.write_text(DONE_OUTSIDE)
+        self.seed = self.directory / "seed.json"
+        self.seed.write_text('{"Job": {"a": {"done": false}, "b": {"done": false}}, "News": {}}')
+        self.domain = parse(DONE_OUTSIDE)
+        self.handlers()
+        self.trouble(waits="work(job=a)")
+        proposed = {"objective": "finish", "revision": 0, "steps": ["work(job=a)", "work(job=b)"]}
+        self.start_call("run", **proposed)
+        self.wait_for("work(job=a)")
+        self.comes_in("tell", "news=n", "job=b")
+        self.assertEqual(self.finished(), {"done": ["work(job=a)"], "revision": 2, "achieved": True})
+
+    def test_a_person_is_needed(self):
+        self.handlers(check=False)
+        self.trouble(lost=NORTH)
+        proposed = self.plan(**SHIP_A)
+        found = self.json("run", **proposed)
+        for again in (False, True):
+            with self.subTest(again=again):
+                self.assertEqual((found["done"], found["revision"], found["achieved"]), ([], 0, False))
+                self.assertIn("only a person can find out", found["why_stopped"])
+                about = found["unsettled"]
+                self.assertEqual(about["step"], NORTH)
+                self.assertEqual(about["known"], "killed by signal 9: the line went dead")
+                self.assertIn("A person has to find out", about["what_now"])
+                self.assertIn(" resolve 1 done (or not-done)", about["what_now"])
+                self.assertNotIn("new_plan", found)
+                found = self.json("run", **proposed)
+        self.assertIn("`run` with any plan settles it", self.json("status")["unsettled"]["what_now"])
+        self.assertEqual(self.ledger(), [NORTH])
+
+    def test_an_earlier_step_is_settled_first(self):
+        for happened in (True, False):
+            with self.subTest(happened=happened):
+                self.db, self.server = self.directory / f"{happened}.db", None
+                journal = self.journal()
+                journal.allow_real_steps()
+                proposed = self.plan(**SHIP_A)
+                attempt = journal.start(next(a for a in actions(self.domain, journal.snapshot()[1])), 0)
+                (self.directory / "ledger").write_text(f"{attempt.key} {attempt.action}\n" if happened else "")
+                found = self.json("run", **proposed)
+                self.assertEqual((found["done"], found["revision"]), ([], int(happened)))
+                outcome = "done" if happened else "not-done"
+                self.assertIn(f"{attempt.action}, was done. It turns out to be {outcome}", found["why_stopped"])
+                self.assertEqual(len(found["new_plan"]["steps"]), 2 if happened else 3)
+                self.assertEqual(len(self.ledger()), int(happened))
+                self.assertTrue(self.json("run", **found["new_plan"])["achieved"])
+                self.assertEqual(len(self.ledger()), 3)
+
+    def test_one_run_at_a_time(self):
+        self.trouble(waits="pack(order=A-small)")
+        proposed = self.plan(**SHIP_A)
+        self.start_call("run", **proposed)
+        self.wait_for("pack(order=A-small)")
+        self.refused("Another run, or a process it started, is still working", "run", **proposed)
+        self.go()
+        self.assertEqual(self.finished()["done"], proposed["steps"])
+
+    def test_what_was_done_is_said_even_if_the_database_breaks(self):
+        proposed = self.plan(**SHIP_A)
+        self.trouble(waits="pack(order=A-small)")
+        self.start_call("run", **proposed)
+        self.wait_for("pack(order=A-small)")
+        connection = sqlite3.connect(self.db)
+        self.addCleanup(connection.close)
+        connection.execute("DROP TABLE events")
+        self.go()
+        found = self.process.communicate(timeout=30)[0].decode()
+        self.assertEqual(found, f"ERROR no such table: events. Done before that: {NORTH}")
+
+
+CALL = """
+import json, sys
+from intent_runtime.mcp import Server, ToolError, text
+tool, arguments, server = json.loads(sys.argv[1])
+with Server(server) as server:
+    try:
+        print(text(server.call(tool, arguments)), end="")
+    except ToolError as exc:
+        print("ERROR", exc, end="")
+"""
+DONE_OUTSIDE = """
+domain d
+entity Job:
+    done: bool
+entity News:
+    job: ref(Job)
+input tell(new news: News, job: Job):
+    set news.job = job.id
+    set job.done = true
+    emits Told
+capability work(job: Job):
+    requires not job.done
+    set job.done = true
+    emits Worked
+objective finish:
+    ensure forall job in Job:
+        job.done
+"""
+KINDS = """
+domain d
+entity Thing:
+    size: int
+    good: bool
+    color: enum(red, blue)?
+    like: ref(Thing)?
+    note: str?
+input add(new thing: Thing, journal: Thing):
+    set thing.note = null
+    emits Added
+"""
+
+
+class InputTests(AssistantCase):
+    def setUp(self):
+        super().setUp()
+        self.options = "--input", "receive", "--input", "pay"
+
+    def test_an_order_comes_in(self):
+        given = {"order": "D-new", "order.sku": "WIDGET", "order.quantity": 2}
+        found = self.json("input_receive", **given)
+        self.assertEqual((found["event"], found["revision"]), ("OrderReceived", 1))
+        self.assertFalse(found["reported_before"])
+        self.assertTrue(self.json("input_receive", **given)["reported_before"])
+        self.refused("order.quantity was 2 and is now 3", "input_receive", **given | {"order.quantity": 3})
+        self.refused("No legal plan", "plan", objective="ship_order", records={"order": "D-new"})
+        self.json("input_pay", payment="P-9", order="D-new")
+        steps = self.json("plan", objective="ship_order", records={"order": "D-new"})["steps"]
+        self.assertEqual(len(steps), 3)
+
+    def test_what_is_refused(self):
+        given = {"order": "D-new", "order.sku": "WIDGET", "order.quantity": 2}
+        for different, message in (
+            ({"order.quantity": "2"}, 'order.quantity must be of type integer, not "2"'),
+            ({"order.quantity": 2.0}, "order.quantity must be of type integer, not 2.0"),
+            ({"order.quantity": 0}, "positive_order_quantity"),
+            ({"order.paid": True}, "Unknown argument: order.paid"),
+            ({"order.sku": "GADGET"}, "precondition 1 failed"),
+            ({"order": "A-small"}, "Order A-small already exists"),
+            ({"order": ""}, "receive needs: order"),
+        ):
+            with self.subTest(different):
+                self.refused(message, "input_receive", **given | different)
+        self.refused("Missing argument: order.quantity", "input_receive", order="D", **{"order.sku": "WIDGET"})
+        self.refused("Unknown Order ID: Z", "input_pay", payment="P", order="Z")
+        self.refused("Unknown tool: input_deliver", "input_deliver", delivery="T")
+        self.assertEqual(self.json("status")["revision"], 0)
+
+    def test_it_does_not_wait_forever(self):
+        assistant = Assistant(self.source, self.domain, json.loads(self.seed.read_text()), {"--db": self.db}, 9, {
+            name: Handler(lambda step: None) for name in self.domain.capabilities
+        }, ["pay"])  # fmt: skip
+        pay = assistant.tools()[-1]
+        with (
+            real_steps(self.journal(), assistant.handlers),
+            mock.patch("intent_runtime.assistant.WAIT", 0.1),
+            self.assertRaisesRegex(Refused, "still going on. Nothing is recorded; report this again later"),
+        ):
+            pay.call(payment="P", order="C-unpaid")
+        self.assertIn("PaymentReceived", pay.call(payment="P", order="C-unpaid"))
+
+    def test_every_kind_of_field(self):
+        self.spec, self.seed = self.directory / "d.intent", self.directory / "seed.json"
+        self.spec.write_text(KINDS)
+        first = {"size": 1, "good": True, "color": None, "like": None, "note": None}
+        self.seed.write_text(json.dumps({"Thing": {"a": first}}))
+        self.options = "--input", "add"
+        self.ask("rules")
+        schema = self.server.tools()[-1]["inputSchema"]
+        kinds = {
+            name: {k: v for k, v in kind.items() if k != "description"} for name, kind in schema["properties"].items()
+        }
+        self.assertEqual(
+            kinds,
+            {
+                "thing": {"type": "string"},
+                "journal": {"type": "string"},
+                "thing.size": {"type": "integer"},
+                "thing.good": {"type": "boolean"},
+                "thing.color": {"type": ["string", "null"], "enum": ["red", "blue", None]},
+                "thing.like": {"type": ["string", "null"]},
+            },
+        )
+        self.assertEqual(schema["required"], ["thing", "journal", "thing.size", "thing.good"])
+        given = {"journal": "a", "thing.size": 3, "thing.good": False}
+        self.refused("must be one of: red, blue, null", "input_add", thing="b", **given, **{"thing.color": "green"})
+        self.refused("must be of type string or null, not 3", "input_add", thing="b", **given, **{"thing.like": 3})
+        self.json("input_add", thing="b", **given)
+        self.json("input_add", thing="c", **given, **{"thing.color": "blue", "thing.like": "b"})
+        things = self.json("status")["state"]["Thing"]
+        self.assertEqual(things["b"], first | {"size": 3, "good": False})
+        self.assertEqual(things["c"], things["b"] | {"color": "blue", "like": "b"})
+
+
+class StoppingTests(RealCase, RawCase):
+    """The table in section 6 of the design, and worse."""
+
+    def run_plan(self, request_id, **more):
+        self.call(0, "plan", objective="fulfil_orders")
+        proposed = self.result()
+        proposed.pop("unsettled", None)
+        self.send("tools/call", request_id, name="run", arguments=proposed, **more)
+        return proposed["steps"]
+
+    def result(self):
+        result = self.answer()["result"]
+        self.assertNotIn("isError", result)
+        return json.loads(result["content"][0]["text"])
+
+    def carry_on(self):
+        """Run until the objective is met, and count how often we had to wait for what still went on."""
+        refused, deadline = 0, time.monotonic() + 30
+        while True:
+            self.assertLess(time.monotonic(), deadline)
+            self.run_plan(1)
+            result = self.answer()["result"]
+            found = result["content"][0]["text"]
+            if "isError" not in result:
+                if json.loads(found)["achieved"]:
+                    return refused
+                continue
+            self.assertIn("is still working on this database", found)
+            refused += 1
+            time.sleep(0.05)
+
+    def test_each_way_of_stopping(self):
+        slow = "ship(order=A-small)"
+        for way in ("cancelled", "input closed", "as Claude Code does", "killed"):
+            with self.subTest(way):
+                self.db = self.directory / f"{way}.db"
+                for name in ("ledger", "busy"):
+                    (self.directory / name).unlink(missing_ok=True)
+                self.trouble(slow=slow)
+                self.start("mcp-server", *self.options)
+                steps = self.run_plan(1)
+                self.wait_for(slow)
+                time.sleep(0.5)
+                if way == "cancelled":
+                    self.send("notifications/cancelled", requestId=1)
+                elif way == "input closed":
+                    self.process.stdin.close()
+                    self.assertEqual(self.process.wait(1), 0)
+                elif way == "killed":
+                    self.process.kill()
+                    self.process.wait()
+                else:
+                    for number, wait in ((signal.SIGINT, 0.1), (signal.SIGTERM, 0.4), (signal.SIGKILL, 10)):
+                        self.process.send_signal(number)
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            self.process.wait(wait)
+                self.trouble()  # but what still goes on stays slow
+                if way != "cancelled":
+                    self.start("mcp-server", *self.options)
+                refused = self.carry_on()
+                self.assertEqual(sorted(self.ledger()), sorted(steps))
+                # If there was no time to stop the step, it finishes by itself and we wait for that.
+                if way != "as Claude Code does":
+                    self.assertEqual(refused > 0, way == "killed")
+
+    def test_stopping_at_any_moment(self):
+        """In a real server, at random moments. Each step is done once, whatever happens."""
+        rng = random.Random(1)
+        for i in range(8):
+            self.db = self.directory / f"{i}.db"
+            (self.directory / "ledger").unlink(missing_ok=True)
+            steps = None
+            for how in rng.choices(("cancel", "close", "kill"), k=3):
+                self.start("mcp-server", *self.options)
+                steps = steps or self.run_plan(1)
+                time.sleep(rng.random() * 0.4)
+                if how == "cancel":
+                    self.send("notifications/cancelled", requestId=1)
+                    self.send("tools/list", "end")
+                    while self.answer()["id"] != "end":
+                        pass
+                elif how == "close":
+                    self.process.stdin.close()
+                else:
+                    self.process.kill()
+                self.finish(self.process)
+            self.start("mcp-server", *self.options)
+            self.carry_on()
+            self.assertEqual(sorted(self.ledger()), sorted(steps), i)
+            self.finish(self.process)
+
+    def test_progress(self):
+        self.start("mcp-server", *self.options)
+        meta = META | {"progressToken": "abc"}
+        steps = self.run_plan(1, meta=meta)
+        told = []
+        while (message := self.answer()).get("method") == "notifications/progress":
+            told.append(message["params"])
+            self.assertNotIn("id", message)
+        self.assertEqual(message["id"], 1)
+        self.assertEqual([one["message"] for one in told], steps)
+        self.assertEqual([(one["progress"], one["total"]) for one in told], [(i, 6) for i in range(6)])
+        self.assertEqual({one["progressToken"] for one in told}, {"abc"})
+
+
+class StopAnywhereTests(AssistantCase):
+    """Stop a run before every line of our own code that does real steps, in a server that goes on after that."""
+
+    EVERY = 7  # only some of the lines, as all of them take a minute
+    HERE = ("effects.py", "serving.py", "assistant.py", "contextlib.py")
+
+    def setUp(self):
+        super().setUp()
+        self.ledger, self.refused = [], False
+        perform, check = self.perform, self.check
+        handlers = {name: Handler(perform, check, retries=1) for name in self.domain.capabilities}
+        self.enterContext(mock.patch("intent_runtime.effects.RETRY_DELAY", 0))
+        options = {"--db": self.db}
+        self.assistant = Assistant(
+            self.source, self.domain, json.loads(self.seed.read_text()), options, 10000, handlers
+        )
+        self.serving = self.assistant.server = Serving(self.assistant.tools(), "")
+
+    def perform(self, step):
+        """Everything happens: the first try is refused, the first answer is lost, and the last one returns a value."""
+        if not self.refused:
+            self.refused = True
+            raise NotDone("not now")
+        self.ledger.append((step.key, step.action))
+        if len(self.ledger) == 1:
+            raise TimeoutError
+        return {"order.tracking": step.key} if step.returns else None
+
+    def check(self, step):
+        if step.key not in dict(self.ledger):
+            return Outcome.NOT_DONE
+        return {"order.tracking": step.key} if step.returns else Outcome.DONE
+
+    def request(self, tool, **arguments):
+        request = Request({"id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+        self.serving.handshake = True
+        return request
+
+    def call(self, request):
+        answer = self.serving._work(request)
+        if answer is None:
+            return None
+        result = answer["result"]
+        self.assertNotIn("isError", result, result)
+        return json.loads(result["content"][0]["text"])
+
+    def stop_at(self, number):
+        """Run, and stop before the line with this number. False if it got to the end first."""
+        request = self.request("run", **self.call(self.request("plan", **SHIP_A)))
+        seen = 0
+
+        def trace(frame, event, _):
+            nonlocal seen
+            if Path(frame.f_code.co_filename).name not in self.HERE:
+                return None
+            if event == "line" and self.serving.current is request:
+                seen += 1
+                if seen == number:
+                    request.cancelled = True
+                    self.serving._signalled()
+            return trace
+
+        sys.settrace(trace)
+        try:
+            self.call(request)
+        finally:
+            sys.settrace(None)
+        return request.cancelled
+
+    def test_a_run_can_be_stopped_before_any_line(self):
+        warnings.simplefilter("ignore", ResourceWarning)  # some files are only closed by gc.collect(), and that's fine
+        number = 1
+        while True:
+            self.db.unlink(missing_ok=True)
+            self.ledger.clear()
+            self.refused = False
+            stopped = self.stop_at(number)
+            with self.subTest(number=number):
+                found = {"new_plan": self.call(self.request("plan", **SHIP_A))}
+                while not found.get("achieved"):
+                    plan = {name: value for name, value in found["new_plan"].items() if name != "unsettled"}
+                    found = self.call(self.request("run", **plan))
+                self.assertEqual(len(self.ledger), 3)
+            if not stopped:
+                break
+            number += self.EVERY
+        self.assertGreater(number, 400)
+
+
+class ProgressTests(unittest.TestCase):
+    def test_a_long_step_shows_signs_of_life(self):
+        sent = []
+        with (
+            mock.patch("intent_runtime.serving.write", lambda message: sent.append(message["params"])),
+            mock.patch("intent_runtime.serving.STILL_BUSY", 0.02),
+        ):
+            progress = Progress(7)
+            time.sleep(0.1)
+            progress.say(0, 2, "first")
+            progress.say(1, 2, "second")
+            time.sleep(0.2)
+            progress.stop()
+            number = len(sent)
+            time.sleep(0.1)
+        self.assertEqual(len(sent), number)
+        self.assertGreater(number, 6)
+        values = [one["progress"] for one in sent]
+        self.assertEqual(values, sorted(set(values)))
+        self.assertLess(values[-1], 2)
+        messages = [one["message"] for one in sent]
+        self.assertEqual(list(dict.fromkeys(messages)), ["Working on it", "first", "second"])
+        self.assertGreater(messages.count("second"), 2)
+        self.assertEqual((sent[0].get("total"), sent[-1]["total"]), (None, 2))
+
+    def test_nobody_asked(self):
+        sent = []
+        with mock.patch("intent_runtime.serving.write", sent.append):
+            for token in (None, True, [1]):
+                progress = Progress(token)
+                progress.say(0, 1, "x")
+                progress.stop()
+        self.assertEqual(sent, [])
+
+    def test_nothing_follows_the_answer(self):
+        def slowly(message):
+            time.sleep(0.05)
+            sent.append(message)
+
+        def call():
+            serving.progress(0, 2, "first")
+            serving.progress(1, 2, "second")
+            return "done"
+
+        sent = []
+        serving = Serving([Tool("work", "", {}, call)], "")
+        serving.handshake = True
+        params = {"name": "work", "_meta": {"progressToken": 1}}
+        with mock.patch("intent_runtime.serving.write", slowly):
+            serving._work(Request({"id": 1, "method": "tools/call", "params": params}))
+            self.assertEqual(len(sent), 2)
+
+    def test_a_signal_that_got_lost(self):
+        """The next step does not start."""
+
+        def call():
+            request.cancelled = True
+            serving.progress(0, 1, "first")
+            self.fail()
+
+        serving = Serving([Tool("work", "", {}, call)], "")
+        serving.handshake = True
+        request = Request({"id": 1, "method": "tools/call", "params": {"name": "work"}})
+        self.assertIsNone(serving._work(request))
 
 
 if __name__ == "__main__":

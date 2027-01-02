@@ -1,6 +1,6 @@
 # Design: Intent as an MCP server
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. The first one is built; [SPEC §9.6](../SPEC.md#96-serving-an-assistant) describes it exactly.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. The first two are built; [SPEC §9.6](../SPEC.md#96-serving-an-assistant) describes it exactly.
 
 This builds on [real steps](design-real-steps.md) and is the other direction of [MCP tools as handlers](design-mcp-tools.md).
 
@@ -66,9 +66,12 @@ MCP says that a person should be able to refuse a call, and most assistants ask 
   "objective": "ship_order",
   "records": {"order": "D-new"},
   "revision": 4,
+  "without": ["reserve(order=D-new, stock=north)"],
   "steps": ["reserve(order=D-new, stock=south)", "pack(order=D-new)", "ship(order=D-new)"]
 }
 ```
+
+`without` is only there if a step should be left out. It was added while building this: after a failed step, the new plan avoids that step, and `run` has to know that to make the same plan again. It is also useful by itself: "don't use the north warehouse".
 
 - **Intent makes the plan again and compares.** If the state has changed or the steps are different, it does nothing and returns the new plan.
 - **It does these steps and no others.** On the command line, `run` looks for another way if a step fails. Here it stops and returns the new plan, because nobody has approved that one.

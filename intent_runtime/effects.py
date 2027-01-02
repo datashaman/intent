@@ -11,12 +11,13 @@ import math
 import os
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
-from contextlib import nullcontext
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
+from io import FileIO
 from typing import Any
 
-from .language import DomainError, Field, require
+from .language import Domain, DomainError, Field, require
 from .runtime import (
     DONE_BUT,
     Action,
@@ -54,7 +55,7 @@ class Unsettled(DomainError):
         if check_failed:
             reason += f". The check could not tell: {check_failed}"
         super().__init__(f"Attempt {attempt.id}, {attempt.action}, {message} What is known: {reason}")
-        self.attempt = attempt
+        self.attempt, self.reason = attempt, reason
 
 
 class Busy(DomainError):
@@ -120,54 +121,78 @@ def run_with_handlers(
 ) -> list[Action]:
     """Like run, but does each action for real. Returns the actions committed, including one left open by an
     earlier run that turned out to be done. Raises Blocked or Unsettled if it cannot go on."""
-    capabilities = set(journal.domain.capabilities)
+    # Each change from outside is followed by a step, or by the end of the run (see RealSteps). There is no need to
+    # give up after a number of them.
+    options.setdefault("max_conflicts", math.inf)
+    with real_steps(journal, handlers) as steps:
+        earlier = steps.settle_earlier()
+        committed = [earlier.action] if earlier and earlier.outcome is Outcome.DONE else []
+        return committed + run(journal, objective, execute=steps.execute, **options)
+
+
+def check_handlers(domain: Domain, handlers: Mapping[str, Handler]) -> None:
+    """Raise DomainError unless each capability has a handler, and one that can do what it needs."""
+    capabilities = set(domain.capabilities)
     missing, unknown = sorted(capabilities - set(handlers)), sorted(set(handlers) - capabilities)
     require(not missing, f"No handler for: {', '.join(missing)}")
     require(not unknown, f"Handlers for unknown capabilities: {', '.join(unknown)}")
-    made_up = sorted(n for n in capabilities if journal.domain.capabilities[n].returns and not handlers[n].perform)
+    made_up = sorted(n for n in capabilities if domain.capabilities[n].returns and not handlers[n].perform)
     require(not made_up, f"Needs a real step, because it returns a value: {', '.join(made_up)}")
-    # The door is ours from planning until after each step, so each change from outside is followed by a step, or
-    # by the end of the run. There is no need to give up after a number of them.
-    options.setdefault("max_conflicts", math.inf)
+
+
+@contextmanager
+def real_steps(journal: Journal, handlers: Mapping[str, Handler]) -> Iterator[RealSteps]:
+    """Until the end of the ``with`` statement, nobody else can do real steps. The state only changes during
+    ``execute``: by the action itself, and by inputs, which are let in after it."""
+    check_handlers(journal.domain, handlers)
     with Lock(journal) as lock, Door(journal) as door:
         journal.allow_real_steps()
-        failed: Counter[Action] = Counter()  # also counts when something comes in before the next try
+        yield RealSteps(journal, handlers, lock, door)
 
-        def execute(action: Action, revision: int) -> int:
-            handler = handlers[action.capability]
-            if handler.perform is None:
-                revision = journal.commit(action, revision, record_only=True)
-                door.let_others_in()
-                return revision
-            while True:
-                attempt = journal.start(action, revision, handler.command)
-                report = perform(journal, handler, describe(journal, attempt, lock))
-                outcome = report.outcome
-                if outcome is not Outcome.DONE:
-                    journal.unclear(attempt, report.error)
-                    lock.renew()  # whatever the handler says, a process it left behind could still do the step
-                if outcome is Outcome.UNKNOWN:  # only now, because find_out needs to know that nothing is running
-                    outcome = find_out(journal, attempt, handler, lock)
-                else:
-                    journal.settle(attempt, outcome, "handler", report.returned)
-                if outcome is Outcome.DONE:
-                    del failed[action]
-                    door.let_others_in()
-                    return revision + 1
-                failed[action] += 1
-                if failed[action] > handler.retries:
-                    door.let_others_in()
-                    raise StepFailed(action, report.error and report.error.removeprefix(DONE_BUT))
-                door.let_others_in(RETRY_DELAY * 2 ** (failed[action] - 1))
 
-        committed = []
+class RealSteps:
+    def __init__(self, journal: Journal, handlers: Mapping[str, Handler], lock: Lock, door: Door):
+        self.journal, self.handlers, self.lock, self.door = journal, handlers, lock, door
+        self.failed: Counter[Action] = Counter()  # also counts when something comes in before the next try
+
+    def settle_earlier(self) -> Attempt | None:
+        """Settle the attempt that an earlier run left open, if there is one, and return it with its outcome.
+        Nothing else can be done before that. Raises Unsettled if only a person can find out."""
         # We hold the lock, so whatever started this attempt is no longer running.
-        attempt = journal.open_attempt()
-        if attempt is not None:
-            handler = handlers[attempt.action.capability]
-            if find_out(journal, attempt, handler, lock) is Outcome.DONE:
-                committed.append(attempt.action)
-        return committed + run(journal, objective, execute=execute, **options)
+        attempt = self.journal.open_attempt()
+        if attempt is None:
+            return None
+        handler = self.handlers[attempt.action.capability]
+        return replace(attempt, outcome=find_out(self.journal, attempt, handler, self.lock))
+
+    def execute(self, action: Action, revision: int) -> int:
+        """Do one action, and return the new revision. Raises StepFailed if it was not done, also after the
+        handler's ``retries``, and Conflict if something came in since ``revision``."""
+        journal, handler = self.journal, self.handlers[action.capability]
+        if handler.perform is None:
+            revision = journal.commit(action, revision, record_only=True)
+            self.door.let_others_in()
+            return revision
+        while True:
+            attempt = journal.start(action, revision, handler.command)
+            report = perform(journal, handler, describe(journal, attempt, self.lock))
+            outcome = report.outcome
+            if outcome is not Outcome.DONE:
+                journal.unclear(attempt, report.error)
+                self.lock.renew()  # whatever the handler says, a process it left behind could still do the step
+            if outcome is Outcome.UNKNOWN:  # only now, because find_out needs to know that nothing is running
+                outcome = find_out(journal, attempt, handler, self.lock)
+            else:
+                journal.settle(attempt, outcome, "handler", report.returned)
+            if outcome is Outcome.DONE:
+                del self.failed[action]
+                self.door.let_others_in()
+                return revision + 1
+            self.failed[action] += 1
+            if self.failed[action] > handler.retries:
+                self.door.let_others_in()
+                raise StepFailed(action, report.error and report.error.removeprefix(DONE_BUT))
+            self.door.let_others_in(RETRY_DELAY * 2 ** (self.failed[action] - 1))
 
 
 def report(
@@ -307,13 +332,23 @@ def beside(journal: Journal, suffix: str) -> str:
     return os.path.realpath(filename) + suffix
 
 
+def open_lock(name: str) -> FileIO:
+    """Open a file to lock. Python also closes it if nobody uses it any more. Otherwise, a program that goes on after
+    Ctrl-C at the wrong moment, as the MCP server does when a call is cancelled, would keep the lock forever."""
+    return FileIO(os.open(name, os.O_RDWR | os.O_CREAT, 0o644), "r+")
+
+
 class Lock:
     """An exclusive lock on a file next to the database. Child processes given the descriptor keep it locked,
     so it is only free once neither a run nor the processes it started are alive."""
 
     def __init__(self, journal: Journal):
         self.filename = beside(journal, ".lock")
-        self.fd: int | None = None
+        self.file: FileIO | None = None
+
+    @property
+    def fd(self) -> int:
+        return self.file.fileno()
 
     def renew(self) -> None:
         """Let go and lock again, which fails if a child process still holds on to it."""
@@ -333,7 +368,7 @@ class Lock:
             import fcntl
         except ImportError:
             raise DomainError("Real steps need Linux or macOS") from None
-        self.fd = os.open(self.filename, os.O_RDWR | os.O_CREAT, 0o644)
+        self.file = open_lock(self.filename)
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -342,19 +377,18 @@ class Lock:
         return self
 
     def __exit__(self, *_) -> None:
-        if self.fd is not None:
-            os.close(self.fd)  # never LOCK_UN: that would also unlock it for a child that is still running
-            self.fd = None
+        if self.file is not None:
+            self.file.close()  # never LOCK_UN: that would also unlock it for a child that is still running
 
 
-def locked(fd: int, how: int, wait: float) -> bool:
+def locked(file: FileIO, how: int, wait: float) -> bool:
     """Lock the file, trying for at most ``wait`` seconds."""
     import fcntl
 
     deadline = time.monotonic() + wait
     while True:
         try:
-            fcntl.flock(fd, how | fcntl.LOCK_NB)
+            fcntl.flock(file, how | fcntl.LOCK_NB)
             return True
         except BlockingIOError:
             if time.monotonic() >= deadline:
@@ -376,7 +410,7 @@ class Door:
         self.names = beside(journal, ".queue"), beside(journal, ".door")
 
     def __enter__(self) -> Door:
-        self.queue, self.door = (os.open(name, os.O_RDWR | os.O_CREAT, 0o644) for name in self.names)
+        self.queue, self.door = map(open_lock, self.names)
         try:
             self.take()
         except BaseException:
@@ -385,8 +419,8 @@ class Door:
         return self
 
     def __exit__(self, *_) -> None:
-        os.close(self.door)
-        os.close(self.queue)
+        self.door.close()
+        self.queue.close()
 
     def take(self) -> None:
         """Take the door after everybody who is waiting for it now."""
@@ -418,10 +452,10 @@ class Visit(Door):
         import fcntl
 
         deadline = time.monotonic() + self.wait
-        for fd, how in ((self.queue, fcntl.LOCK_SH), (self.door, fcntl.LOCK_EX)):
-            if locked(fd, how, 0):
+        for file, how in ((self.queue, fcntl.LOCK_SH), (self.door, fcntl.LOCK_EX)):
+            if locked(file, how, 0):
                 continue
-            if fd == self.door:
+            if file is self.door:
                 self.waiting()
-            if not locked(fd, how, deadline - time.monotonic()):
+            if not locked(file, how, deadline - time.monotonic()):
                 raise Busy("A real step is still going on. Nothing is recorded; report this again later")

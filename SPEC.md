@@ -775,21 +775,44 @@ Classification depends on the start state as well as the specification. The same
 
 ### 9.6 Serving an assistant
 
-*New since v0.10.* `intent mcp-server` is an MCP server over standard input and output, for an assistant to use. It speaks version 2026-07-28 of MCP, and the older versions that begin with a handshake. The spec, the seed and the name of the database are fixed when it starts, and it stops at once if there is a mistake in them. These tools only look:
+*New since v0.10.* `intent mcp-server` is an MCP server over standard input and output, for an assistant to use. It speaks version 2026-07-28 of MCP, and the older versions that begin with a handshake. The spec, the seed, the handlers file and the name of the database are fixed when it starts, and it stops at once if there is a mistake in them.
 
 | Tool | Arguments | Answer |
 |---|---|---|
 | `status` | `record`: only the record with this ID | The same as `intent status`, as JSON |
 | `rules` | | The text of the spec |
-| `plan` | `objective`, and `records` if it has parameters: `{"order": "D-new"}` | `objective`, `records`, `revision` and `steps`, as JSON |
+| `plan` | `objective`; `records` if it has parameters: `{"order": "D-new"}`; `without`: a list of steps to leave out | `objective`, `records`, `without`, `revision` and `steps`, as JSON |
 | `history` | `record`: only what involves the record with this ID | The latest `attempts` and `changes`, newest first, as JSON |
+| `run`, only with `--handlers FILE` | The answer of `plan`: `objective`, `records`, `without`, `revision` and `steps` | What was done, as JSON ([§9.6.1](#961-carrying-out-a-plan)) |
+| `input_NAME`, for each `--input NAME` | An ID for each parameter, such as `order`, and a value for each given field, such as `order.quantity` | The event, and `reported_before`, as JSON |
 
 - If there is an open attempt ([§9.4](#94-real-steps)), `status` and `plan` also say so, under `unsettled`, with the command for a person to settle it. There is no tool for that.
 - `status` and `history` show at most about 20,000 characters of records or changes, and say how many they left out.
+- An input waits at most 30 seconds for a real step that is going on, and is then refused with `Busy`.
 - What goes wrong in a tool, such as `NoPlan`, is an answer with `isError`, so that the assistant sees it.
-- It answers one call at a time. A call that is cancelled is stopped and gets no answer. The server stops when its input is closed, or with Ctrl-C.
+- It answers one call at a time. If a call has a `progressToken`, the client is told which step is going on, and again every 10 seconds.
+- A call that is cancelled is stopped like a command with Ctrl-C, and gets no answer. The server stops when its input is closed, or with Ctrl-C.
 
-[The design](docs/design-intent-as-mcp-server.md) explains the choices. Carrying out a plan and reporting inputs are not built yet.
+[The design](docs/design-intent-as-mcp-server.md) explains the choices.
+
+#### 9.6.1 Carrying out a plan
+
+`run` does the given steps and no others:
+
+1. If there is an open attempt, settle it as in [§9.4](#94-real-steps), and stop.
+2. Plan again, without the steps in `without`. Unless the revision and the steps are the same as the given ones, stop. If the plan is empty, the objective is met.
+3. Do each step as in §9.4, including the handler's `retries`. Stop if it was not done.
+4. If something came in since the previous step ([§9.2.1](#921-inputs)), plan again. Unless the steps are the same as the remaining ones, stop.
+
+The answer has `done` (the steps done by this call), `revision` and `achieved`. If it stopped early, or the objective is not met at the end, it also has `why_stopped` and one of these:
+
+| | |
+|---|---|
+| `new_plan` | A plan from here, which can be given to `run`. If a step was not done, it is now in `without` |
+| `no_new_plan` | Why there is none |
+| `unsettled` | The open attempt, if it is not known whether its step was done |
+
+Nothing stays ruled out: a plan without `without` can use a failed step again. The database counts as used for real steps (§9.4) from the first `run`.
 
 ### 9.7 Error classes
 
@@ -849,3 +872,4 @@ Out of scope for v0.10 (see also the [README](README.md#limits)): deleting recor
 | §9.4.1 | `tests/test_commands.py` |
 | §9.4.2 | `tests/test_tools.py` and `tests/test_servers.py`, `tests/test_mcp.py` and `tests/test_web.py` for the protocol, and `tests/test_drafts.py` and `tests/test_servers.py` for `intent mcp-tools` |
 | §9.5 | `AnalysisTests` (one test per classification, plus `test_every_reported_dead_end_is_real`) |
+| §9.6 | `tests/test_assistant.py`; `StopAnywhereTests` stops a run before many lines of the code that does it |

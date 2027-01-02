@@ -1,8 +1,9 @@
 """A small MCP server over standard input and output. It knows nothing about Intent; assistant.py has the tools.
 
 One thread reads, so that the client can cancel a call or go away while we work on it. The main thread does the
-work and writes the answers, one call at a time. Stopping a call is done the same way as Ctrl-C does it, which
-the rest of Intent is built to survive. docs/design-intent-as-mcp-server.md explains the choices.
+work and writes the answers, one call at a time. During a call, a third one tells the client how far it is. Stopping
+a call is done the same way as Ctrl-C does it, which the rest of Intent is built to survive.
+docs/design-intent-as-mcp-server.md explains the choices.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import signal
 import threading
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from . import __version__
@@ -24,7 +25,8 @@ PREFIX = "io.modelcontextprotocol/"
 ABOUT_US = {"name": "intent", "version": __version__}
 PARSE_ERROR, INVALID_REQUEST, UNKNOWN_METHOD, INVALID_PARAMS, INTERNAL_ERROR = -32700, -32600, -32601, -32602, -32603
 UNSUPPORTED_VERSION = -32022
-TYPES = {"string": str, "integer": int, "boolean": bool, "object": dict, "array": list}
+TYPES = {"string": str, "integer": int, "boolean": bool, "object": dict, "array": list, "null": type(None)}
+STILL_BUSY = 10.0  # seconds between two signs of life during a long call, as some clients give up after a minute
 
 Message = dict[str, Any]
 
@@ -52,14 +54,13 @@ class Tool:
     parameters: dict[str, Any]  # a JSON schema for each
     call: Callable[..., str]  # raises Refused
     required: tuple[str, ...] = ()
-    read_only: bool = True
+    hints: dict[str, bool] = field(default_factory=lambda: {"readOnlyHint": True, "openWorldHint": False})
 
     def described(self) -> Message:
         schema = {"type": "object", "properties": self.parameters, "additionalProperties": False}
         if self.required:
             schema["required"] = list(self.required)
-        hints = {"readOnlyHint": self.read_only, "openWorldHint": not self.read_only}
-        return {"name": self.name, "description": self.description, "inputSchema": schema, "annotations": hints}
+        return {"name": self.name, "description": self.description, "inputSchema": schema, "annotations": self.hints}
 
     def check(self, arguments: Message) -> None:
         """Assistants make mistakes, and not every client checks the arguments."""
@@ -75,10 +76,14 @@ class Tool:
 
 def check(name: str, value: Any, schema: Message) -> None:
     """Check a value against the few parts of JSON Schema that our tools use."""
-    if type(value) is not TYPES[schema["type"]]:
-        raise Refused(f"{name} must be of type {schema['type']}, not {json.dumps(value)}")
+    types = schema["type"] if type(schema["type"]) is list else [schema["type"]]
+    if type(value) not in [TYPES[one] for one in types]:
+        raise Refused(f"{name} must be of type {' or '.join(types)}, not {json.dumps(value)}")
     if "enum" in schema and value not in schema["enum"]:
-        raise Refused(f"{name} must be one of: {', '.join(schema['enum'])}")
+        raise Refused(f"{name} must be one of: {', '.join(one or 'null' for one in schema['enum'])}")
+    if type(value) is list:
+        for i, part in enumerate(value):
+            check(f"{name}.{i}", part, schema["items"])
     if type(value) is dict and "additionalProperties" in schema:
         for key, part in value.items():
             check(f"{name}.{key}", part, schema["additionalProperties"])
@@ -88,6 +93,47 @@ class Request:
     def __init__(self, message: Message):
         self.id, self.method, self.params = message["id"], message["method"], message.get("params", {})
         self.cancelled = False
+
+    @property
+    def meta(self) -> Message:
+        meta = self.params.get("_meta") if type(self.params) is dict else None
+        return meta if type(meta) is dict else {}
+
+
+class Progress:
+    """Tells the client how far a call is, if it gave a token for that. Another thread repeats the last thing that was
+    said, so that the client can tell a long step from a server that hangs."""
+
+    def __init__(self, token: Any):
+        self.token = token
+        self.said: queue.SimpleQueue[tuple[int, int | None, str] | None] = queue.SimpleQueue()
+        self.thread = threading.Thread(target=self._tell, daemon=True) if type(token) in (str, int) else None
+        if self.thread:
+            self.thread.start()
+
+    def say(self, done: int, total: int | None, message: str) -> None:
+        self.said.put((done, total, message))
+
+    def stop(self) -> None:
+        """Wait until all of it is sent. Nothing may follow the answer."""
+        if self.thread:
+            self.said.put(None)
+            self.thread.join()
+
+    def _tell(self) -> None:
+        latest, repeats, last = (0, None, "Working on it"), 0, -1.0
+        while True:
+            try:
+                latest, repeats = self.said.get(timeout=STILL_BUSY), 0
+            except queue.Empty:
+                repeats += 1
+            if latest is None:
+                return
+            done, total, message = latest
+            # It has to increase each time, but only a step that is done counts as 1.
+            last = max(done + repeats / (repeats + 50), last + 0.0001)
+            about = {"progressToken": self.token, "progress": last, "message": message}
+            write(notification("notifications/progress", about | ({} if total is None else {"total": total})))
 
 
 class Serving:
@@ -99,6 +145,7 @@ class Serving:
         self.requests: queue.Queue[Request | Message | None] = queue.Queue()  # a Message is an answer already
         self.waiting: dict[str | int, Request] = {}  # those without an answer yet
         self.current: Request | None = None  # the one that may be stopped
+        self.told = Progress(None)  # about that one
         self.gone = False  # the client is
         self.handshake = False  # the client speaks an old version
 
@@ -111,6 +158,15 @@ class Serving:
             if answer is not None and not write(answer):
                 return
 
+    def progress(self, done: int, total: int | None, message: str) -> None:
+        """A tool calls this between the parts of its work. Raises Stopped if it should not go on, because Python drops
+        what a signal raises if it happens to be freeing something."""
+        request = self.current
+        if request is None or request.cancelled or self.gone:
+            self.current = None
+            raise Stopped
+        self.told.say(done, total, message)
+
     def _signalled(self, *_) -> None:
         """Runs in the main thread, in between whatever it is doing. So while ``current`` is set, and only then, it
         can be stopped. Once is enough: after that, it is cleaning up."""
@@ -121,6 +177,7 @@ class Serving:
 
     def _work(self, request: Request) -> Message | None:
         answer = None
+        self.told = Progress(request.meta.get("progressToken"))
         try:
             self.current = request
             if not (request.cancelled or self.gone):
@@ -128,6 +185,8 @@ class Serving:
             self.current = None
         except Stopped:
             answer = None  # a cancelled call gets none
+        if not self.gone:
+            self.told.stop()
         self.waiting.pop(request.id, None)
         return answer
 
@@ -149,8 +208,7 @@ class Serving:
             version = wanted if wanted in OLD_VERSIONS else OLD_VERSIONS[0]
             about = {"capabilities": {"tools": {}}, "serverInfo": ABOUT_US, "instructions": self.instructions}
             return {"protocolVersion": version, **about}
-        meta = params.get("_meta")
-        meta = meta if type(meta) is dict else {}
+        meta = request.meta
         if PREFIX + "protocolVersion" not in meta and (self.handshake or request.method == "ping"):
             return self._old(request.method, params)
         version = meta.get(PREFIX + "protocolVersion")
@@ -246,6 +304,10 @@ class Serving:
 
 def reply(request_id: str | int | None, **outcome: Message) -> Message:
     return {"jsonrpc": "2.0", "id": request_id, **outcome}
+
+
+def notification(method: str, params: Message) -> Message:
+    return {"jsonrpc": "2.0", "method": method, "params": params}
 
 
 def write(message: Message) -> bool:

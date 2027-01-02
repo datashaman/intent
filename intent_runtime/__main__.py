@@ -210,8 +210,12 @@ def main() -> int:
     )
     about_server = "how to start the server, or its address, followed by a command that prints an access token"
     tools_cmd.add_argument("server", nargs=argparse.REMAINDER, metavar="SERVER ...", help=about_server)
-    sub.add_parser(
-        "mcp-server", help="let an assistant look at the state and make plans, over standard input and output"
+    server_cmd = sub.add_parser("mcp-server", help="let an assistant use all this, over standard input and output")
+    server_cmd.add_argument(
+        "--handlers", type=Path, metavar="FILE", help="let it carry out plans, with the commands in this TOML file"
+    )
+    server_cmd.add_argument(
+        "--input", action="append", default=[], metavar="INPUT", help="let it report this input. Can be repeated"
     )
     args, more = parser.parse_known_args()
     if more and ("given" not in args or any(text.startswith("-") for text in more)):
@@ -232,7 +236,8 @@ def main() -> int:
         seed = json.loads((args.seed or seed_for(args.spec)).read_text())
         if args.command == "mcp-server":
             options = {"--spec": args.spec, "--db": args.db} | ({"--seed": args.seed} if args.seed else {})
-            Assistant(source, domain, seed, options, args.max_states).serve()
+            handlers = load_handlers(args.handlers, domain) if args.handlers else None
+            Assistant(source, domain, seed, options, args.max_states, handlers, args.input).serve()
             return 0
         objective = objective_from(args.objective, args.given) if "objective" in args else ""
         with Journal(args.db, source, domain, seed) as journal:
