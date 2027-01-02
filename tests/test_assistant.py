@@ -374,9 +374,16 @@ class ProtocolTests(RawCase):
         self.start()
         rng = random.Random(0)
         answered = 0
+        self.call("first", "plan", objective="fulfil_orders")  # this one also waits for the server to start
+        self.answer()
+        began = time.monotonic()
+        for i in range(5):
+            self.call(i, "plan", objective="fulfil_orders")
+            self.answer()
+        usual = (time.monotonic() - began) / 5
         for i in range(150):
             self.call(f"call{i}", "plan", objective="fulfil_orders")
-            time.sleep(rng.random() * 0.02)
+            time.sleep(rng.random() * 2 * usual)
             self.send("notifications/cancelled", requestId=f"call{i}")
             self.raw(b'{"id": "ping%d", "method": "ping"}' % i)
             answer = self.answer()
@@ -528,6 +535,7 @@ class RunTests(RealCase):
         hints = {name: tool["annotations"].get("readOnlyHint") for name, tool in tools.items()}
         self.assertEqual([name for name, hint in hints.items() if hint is False], names[-1])
         self.assertTrue(tools["run"]["annotations"]["destructiveHint"])
+        self.assertIn("wait for their yes", tools["run"]["description"])  # without this, many don't
         # What a plan says is what a run needs.
         self.json("status")
         proposed = self.plan(**SHIP_A, without=[NORTH])
@@ -609,6 +617,7 @@ class RunTests(RealCase):
         self.assertEqual((found["done"], found["revision"]), ([], 0))
         self.assertEqual(found["why_stopped"], f"{NORTH} was not done: exit code 1: the door is closed")
         proposed = found["new_plan"]
+        self.assertIn("wait for a yes", found["what_now"])
         self.assertEqual(proposed["without"], [NORTH])
         self.assertEqual(proposed["steps"][0], SOUTH)
         self.assertEqual(proposed, self.plan(**SHIP_A, without=[NORTH]))
@@ -1105,6 +1114,12 @@ class StopAnywhereTests(AssistantCase):
 
 
 class ProgressTests(unittest.TestCase):
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 20
+        while not condition():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
     def test_a_long_step_shows_signs_of_life(self):
         sent = []
         with (
@@ -1112,21 +1127,19 @@ class ProgressTests(unittest.TestCase):
             mock.patch("intent_runtime.serving.STILL_BUSY", 0.02),
         ):
             progress = Progress(7)
-            time.sleep(0.1)
+            self.wait_until(lambda: len(sent) >= 2)
             progress.say(0, 2, "first")
             progress.say(1, 2, "second")
-            time.sleep(0.2)
+            self.wait_until(lambda: [one["message"] for one in sent].count("second") >= 4)
             progress.stop()
             number = len(sent)
             time.sleep(0.1)
         self.assertEqual(len(sent), number)
-        self.assertGreater(number, 6)
         values = [one["progress"] for one in sent]
         self.assertEqual(values, sorted(set(values)))
         self.assertLess(values[-1], 2)
         messages = [one["message"] for one in sent]
         self.assertEqual(list(dict.fromkeys(messages)), ["Working on it", "first", "second"])
-        self.assertGreater(messages.count("second"), 2)
         self.assertEqual((sent[0].get("total"), sent[-1]["total"]), (None, 2))
 
     def test_nobody_asked(self):

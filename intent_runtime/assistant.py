@@ -42,7 +42,8 @@ works out the steps for an objective by itself. Use `rules` to find out why some
 to see the steps for an objective. A step in a plan has not been done."""
 ONLY_LOOKS = "Nothing here changes anything, so nobody should be told that a step was done because it is in a plan."
 CAN_RUN = """\
-`run` does the steps of a plan for real. Show the steps to the person you work for before that. Only what `run` lists \
+`run` does the steps of a plan for real. Before that, show the steps to the person you work for and wait for their \
+yes, unless they said that you don't have to ask. Only what `run` lists \
 as done has been done. If it is not known whether a step was done, do not guess, and do not do it in another way: a \
 person has to find out."""
 CAN_REPORT = """\
@@ -141,10 +142,12 @@ class Assistant:
             tools.append(
                 Tool(
                     "run",
-                    "Does the steps of a plan for real, in the outside world. Give it exactly what `plan` answered: "
-                    "objective, records, without, revision and steps. It does these steps and no others. If the plan "
-                    "is not up to date, a step fails, or the remaining steps change, it stops, says why, and gives a "
-                    "new plan. That one has to be approved again before you run it.",
+                    "Does the steps of a plan for real, in the outside world. First show the person the steps of this "
+                    "plan and wait for their yes, even if they asked for the result already: they have not seen how it "
+                    "will be done. Only skip that if they said that you don't have to ask. Give it exactly what `plan` "
+                    "answered: objective, records, without, revision and steps. It does these steps and no others. If "
+                    "the plan is not up to date, a step fails, or the remaining steps change, it stops, says why, and "
+                    "gives a new plan, which needs a new yes.",
                     wanted
                     | {
                         "revision": {"type": "integer", "description": "The revision that the plan is for."},
@@ -310,7 +313,8 @@ class Assistant:
         if unsettled:
             return result | unsettled
         try:
-            return result | {"new_plan": self.plan(journal, objective, records, without)}
+            ask = "Nobody has seen this new plan yet. Show its steps and wait for a yes before you run it"
+            return result | {"new_plan": self.plan(journal, objective, records, without), "what_now": ask}
         except DomainError as exc:
             return result | {"no_new_plan": str(exc)}
 

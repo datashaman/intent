@@ -793,7 +793,9 @@ Classification depends on the start state as well as the specification. The same
 - It answers one call at a time. If a call has a `progressToken`, the client is told which step is going on, and again every 10 seconds.
 - A call that is cancelled is stopped like a command with Ctrl-C, and gets no answer. The server stops when its input is closed, or with Ctrl-C.
 
-[The design](docs/design-intent-as-mcp-server.md) explains the choices.
+The descriptions of the tools ask the assistant to show the steps and wait for a yes before `run`. Intent can't enforce that; only the question that the assistant's own program asks before a call can.
+
+[The design](docs/design-intent-as-mcp-server.md) explains the choices, and [the examples](examples/README.md#letting-an-assistant-use-it) show how to set it up.
 
 #### 9.6.1 Carrying out a plan
 
@@ -808,7 +810,7 @@ The answer has `done` (the steps done by this call), `revision` and `achieved`. 
 
 | | |
 |---|---|
-| `new_plan` | A plan from here, which can be given to `run`. If a step was not done, it is now in `without` |
+| `new_plan` | A plan from here, which can be given to `run`. If a step was not done, it is now in `without`. `what_now` asks the assistant to show it to a person first |
 | `no_new_plan` | Why there is none |
 | `unsettled` | The open attempt, if it is not known whether its step was done |
 
