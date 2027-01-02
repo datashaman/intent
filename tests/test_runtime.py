@@ -1197,7 +1197,7 @@ objective both:
 
     def test_agrees_with_full_search_on_warehouses_with_a_history(self):
         rng, lengths = random.Random(0), []
-        domain = parse((ROOT / "examples" / "warehouse" / "warehouse.intent").read_text() + SHIP_ORDER)
+        domain = parse((ROOT / "examples" / "warehouse" / "warehouse.intent").read_text())
         for _ in range(300):
             stocks = {name: {"sku": rng.choice("WG"), "available": rng.randint(0, 3)} for name in ("north", "south")}
             orders = {}
@@ -1219,7 +1219,7 @@ objective both:
                 stock["capacity"] = stock["available"] + sum(
                     o["quantity"] for o in orders.values() if o["stock"] == name
                 )
-            state = {"Order": orders, "Stock": stocks}
+            state = {"Order": orders, "Stock": stocks, "Payment": {}, "Delivery": {}}
             one = [Goal("ship_order", (("order", order),)) for order in orders]
             for objective in ("fulfil_orders", "recall_orders", *one):
                 lengths.append(self.found_by_both(domain, state, objective, state))
@@ -1281,6 +1281,8 @@ objective both:
             state = {
                 "Order": {"y": {**new}, "z": {**new}, **{f"old{i}": {**old} for i in range(history)}},
                 "Stock": {"north": {"sku": "WIDGET", "capacity": history + 2, "available": 2}},
+                "Payment": {},
+                "Delivery": {},
             }
             found = plan(domain, state, "fulfil_orders", max_states=100)
             self.assertEqual(len(found.actions), 6)

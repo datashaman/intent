@@ -1,6 +1,6 @@
 # Design: adding records to a running database
 
-**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. All four are built; SPEC [§9.1.3](../SPEC.md#913-independent-actions), [§3.8](../SPEC.md#38-input), [§9.2.1](../SPEC.md#921-inputs) and [§3.5](../SPEC.md#35-invariant-objective-evaluation) describe them exactly. The examples don't use them yet.
+**Status:** accepted, including the recommendations in [§9](#9-decisions). [§10](#10-building-and-testing-it) lists the stages. All four are built; SPEC [§9.1.3](../SPEC.md#913-independent-actions), [§3.8](../SPEC.md#38-input), [§9.2.1](../SPEC.md#921-inputs) and [§3.5](../SPEC.md#35-invariant-objective-evaluation) describe them exactly. The [warehouse example](../examples/README.md#new-orders-payments-and-deliveries) uses all of it.
 
 This would solve the biggest limit of [Intent as an MCP server](design-intent-as-mcp-server.md): "ship this new order" is impossible, because every order comes from the seed file.
 
@@ -165,4 +165,4 @@ All five recommendations were accepted.
 3. **During a run:** waiting inputs go first, and conflicts are counted in a row. The existing tests that kill Intent at many points then also report things in between, and check that everything is recorded once.
 4. **Objectives for one record**, for `plan`, `run` and `analyse`.
 
-After that, the warehouse example gets new orders, payments and deliveries, and the MCP server can offer them to an assistant.
+After that, the warehouse example gets new orders, payments and deliveries (done), and the MCP server can offer them to an assistant.

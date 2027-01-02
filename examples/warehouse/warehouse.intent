@@ -1,4 +1,5 @@
-# Fulfilment, with a courier that gives each parcel a tracking number and can cancel it.
+# Fulfilment, with a courier that gives each parcel a tracking number and can cancel it, and with new orders,
+# payments and deliveries that come in while it is in use.
 domain warehouse
 
 entity Order:
@@ -13,6 +14,38 @@ entity Stock:
     sku: str
     capacity: int
     available: int
+
+# What comes in from outside. Intent never plans these; somebody reports that they happened.
+
+entity Payment:
+    order: ref(Order)
+
+entity Delivery:
+    stock: ref(Stock)
+    quantity: int
+
+input receive(new order: Order):
+    requires exists(stock in Stock, stock.sku == order.sku)
+    set order.paid = false
+    set order.status = pending
+    set order.stock = null
+    set order.tracking = null
+    emits OrderReceived
+
+input pay(new payment: Payment, order: Order):
+    requires not order.paid
+    set payment.order = order.id
+    set order.paid = true
+    emits PaymentReceived
+
+input deliver(new delivery: Delivery, stock: Stock):
+    requires delivery.quantity > 0
+    set delivery.stock = stock.id
+    set stock.capacity += delivery.quantity
+    set stock.available += delivery.quantity
+    emits GoodsDelivered
+
+# What Intent can do.
 
 capability reserve(order: Order, stock: Stock):
     requires order.paid
@@ -75,6 +108,9 @@ invariant shipped_orders_can_be_tracked:
 objective fulfil_orders:
     ensure forall order in Order:
         order.paid implies order.status == shipped
+
+objective ship_order(order: Order):
+    ensure order.status == shipped
 
 objective recall_orders:
     ensure forall order in Order:

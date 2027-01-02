@@ -19,6 +19,9 @@ from intent_runtime.runtime import Conflict, Journal, NoPlan, Outcome, StepOpen,
 
 ROOT = Path(__file__).resolve().parent.parent
 WAREHOUSE = (ROOT / "examples" / "warehouse" / "warehouse.intent").read_text()
+# These tests need stranger inputs than those of the example, so they replace them.
+BEFORE, REST = WAREHOUSE.split("# What comes in from outside.")
+WAREHOUSE = BEFORE + REST.partition("# What Intent can do.")[2]
 INPUTS = """
 entity Payment:
     amount: int
@@ -138,7 +141,6 @@ class InputCase(unittest.TestCase):
         self.directory = Path(directory.name)
         self.domain = parse(SPEC)
         self.seed = json.loads((ROOT / "examples" / "warehouse" / "warehouse.seed.json").read_text())
-        self.seed |= {"Payment": {}, "Delivery": {}}
         self.db = self.directory / "intent.db"
 
     def open(self):

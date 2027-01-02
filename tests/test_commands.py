@@ -398,11 +398,37 @@ class CommandLineTests(CommandsTestCase):
             self.assertEqual(list(world["reserved"]), done["reserve"])
             self.assertEqual([parcel["key"] for parcel in world["parcels"].values()], done["ship"])
 
-            # A later run cancels both parcels, which the courier only knows by the recorded numbers.
+            # New orders come in, as in the walkthrough in examples/README.md.
+            ship = *spec, "run", "ship_order", "order=D-new", *handlers
+            receive = *spec, "input", "receive", "order=D-new", "order.quantity=4"
+            self.assertIn("precondition 1 failed", self.intent(*receive, "order.sku=GADGET", code=1))  # not sold here
+            self.assertIn("order.paid cannot be given", self.intent(*receive, "order.paid=true", code=1))
+            self.intent(*receive, "order.sku=WIDGET")
+            self.assertIn("No legal plan", self.intent(*ship, code=1))  # not paid yet
+            self.intent(*spec, "input", "pay", "payment=P-1", "order=D-new")
+            stopped = self.intent(*ship, code=1)  # north is closed, and south is empty
+            self.assertIn("\n- reserve(order=D-new, stock=north) was not done: exit code 1: the north", stopped)
+            for repeated in (False, True):
+                deliver = "input", "deliver", "delivery=T-1", "stock=south", "delivery.quantity=10"
+                self.assertEqual(self.intent(*spec, *deliver)["reported_before"], repeated)
+            self.assertEqual(self.intent(*spec, "status")["state"]["Stock"]["south"]["available"], 10)
+            # An order that is too big stops the objective for all orders, but not the one for a single order.
+            self.intent(*spec, "input", "receive", "order=E-huge", "order.sku=WIDGET", "order.quantity=99")
+            self.intent(*spec, "input", "pay", "payment=P-2", "order=E-huge")
+            self.assertIn("No legal plan", self.intent(*spec, "run", "fulfil_orders", *handlers, code=1))
+            result = self.intent(*ship)
+            self.assertEqual(
+                result["executed"], ["reserve(order=D-new, stock=south)", "pack(order=D-new)", "ship(order=D-new)"]
+            )
+            self.assertEqual(tracking()["D-new"], "PARCEL-3")
+
+            # A later run cancels the parcels, which the courier only knows by the recorded numbers.
             result = self.intent(*spec, "run", "recall_orders", *handlers)
-            self.assertEqual(result["executed"], ["cancel(order=A-small)", "cancel(order=B-large)"])
+            self.assertEqual(
+                result["executed"], [f"cancel(order={order})" for order in ("A-small", "B-large", "D-new")]
+            )
             world = json.loads(world_file.read_text())
-            self.assertEqual([parcel["cancelled"] for parcel in world["parcels"].values()], [True, True])
+            self.assertEqual([parcel["cancelled"] for parcel in world["parcels"].values()], [True, True, True])
             self.assertEqual(set(tracking().values()), {None})
 
     def test_ctrl_c_stops_the_command_and_leaves_the_step_open(self):

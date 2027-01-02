@@ -5,7 +5,7 @@
 | [Fulfilment](#fulfilment) | Planning around a choice that looks fine but leads nowhere |
 | [Publishing](#publishing) | The same engine in another domain, where the objective is really a script |
 | [Rostering](#rostering) | A realistic problem with many rules and one capability |
-| [Warehouse](#doing-real-work) | Running real commands and MCP tools, including ones that fail or return a value |
+| [Warehouse](#doing-real-work) | Running real commands and MCP tools, including ones that fail or return a value, and [new orders](#new-orders-payments-and-deliveries) that come in |
 
 Run the commands from the project root. They use `intent`, which `pip install -e .` provides; `python3 -m intent_runtime` is the same without installing. Each example needs its own database file.
 
@@ -102,7 +102,7 @@ For larger rosters, see [performance](../docs/performance.md).
 
 So far, `run` has only recorded each step. With a handlers file it also runs a command for each one.
 
-[warehouse.intent](warehouse/warehouse.intent) is the fulfilment domain with two additions. Shipping gives back a tracking number, which isn't known until the parcel is booked. And a shipment can be cancelled:
+[warehouse.intent](warehouse/warehouse.intent) is the fulfilment domain with three additions. New orders, payments and deliveries can [come in](#new-orders-payments-and-deliveries). A shipment can be cancelled. And shipping gives back a tracking number, which isn't known until the parcel is booked:
 
 ```text
 capability ship(order: Order):
@@ -151,6 +151,58 @@ Both orders are still shipped. The attempts, in short:
 | `reserve(order=B-large, stock=south)` | done | |
 | `ship(order=B-large)` | done | |
 
+### New orders, payments and deliveries
+
+The seed is only the start. The spec also says what can come in from outside later, each as an `input`:
+
+```text
+input receive(new order: Order):
+    requires exists(stock in Stock, stock.sku == order.sku)
+    set order.paid = false
+    set order.status = pending
+    set order.stock = null
+    set order.tracking = null
+    emits OrderReceived
+```
+
+An input looks like a capability, but Intent never plans it. Somebody reports that it happened. Here a customer orders 4 widgets and pays:
+
+```sh
+intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
+  input receive order=D-new order.sku=WIDGET order.quantity=4
+intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
+  input pay payment=P-1 order=D-new
+```
+
+You give the fields that the input doesn't set itself. So nobody can report an order that is already paid, or make up a tracking number. An order for a product that the warehouse doesn't sell is refused.
+
+Then ship that one order:
+
+```sh
+intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
+  run ship_order order=D-new --handlers examples/warehouse/handlers.toml
+```
+
+```text
+Error: No legal plan without the steps that failed:
+- reserve(order=D-new, stock=north) was not done: exit code 1: the north warehouse is closed for stocktaking
+```
+
+North is still closed, and the first two orders took everything from south. So report a delivery to south, and run `ship_order` again. Now it works:
+
+```sh
+intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
+  input deliver delivery=T-1 stock=south delivery.quantity=10
+intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
+  run ship_order order=D-new --handlers examples/warehouse/handlers.toml
+```
+
+- **If you aren't sure that a report arrived, send it again.** The ID shows that Intent knows it already, so the 10 widgets are not counted twice. That is why each payment and delivery is a record with its own ID. With other values, it is an error.
+- **You can report things during a run.** They are recorded after the current step.
+- **`ship_order` is about one order, `fulfil_orders` about all of them.** Once somebody has paid for 99 widgets, there is no plan for `fulfil_orders` until enough are delivered. The other orders can still be shipped one by one.
+
+[SPEC §3.8](../SPEC.md#38-input) has the exact rules for inputs, and [§9.2.1](../SPEC.md#921-inputs) those for reporting.
+
 ### Using a value later
 
 Suppose the products have to be recalled. The courier knows nothing about orders, only about tracking numbers. Intent recorded those, and passes them on:
@@ -160,7 +212,7 @@ intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
   run recall_orders --handlers examples/warehouse/handlers.toml
 ```
 
-Both parcels are cancelled, by number. You can see that in `examples/warehouse/world.json`, which holds what "really" happened. To start over, delete that file and `warehouse.db`.
+All parcels are cancelled, by number. You can see that in `examples/warehouse/world.json`, which holds what "really" happened. To start over, delete that file and `warehouse.db`.
 
 Rules can ask whether a returned value is there, but not what it is. [SPEC §3.7](../SPEC.md#37-returned-values) explains why.
 
@@ -251,7 +303,7 @@ intent --spec examples/warehouse/warehouse.intent --db warehouse-mcp.db \
   run fulfil_orders --handlers examples/warehouse/handlers-mcp.toml
 ```
 
-The steps are the same as above. In the handlers file you can mix commands and tools; `reserve` is still a command here. [SPEC §9.4.2](../SPEC.md#942-mcp-tools) has every setting.
+The steps are the same as above, and so are the inputs, which need no handler. In the handlers file you can mix commands and tools; `reserve` is still a command here. [SPEC §9.4.2](../SPEC.md#942-mcp-tools) has every setting.
 
 ### Using an MCP server on the web
 

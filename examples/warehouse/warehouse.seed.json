@@ -7,5 +7,7 @@
   "Stock": {
     "north": {"sku": "WIDGET", "capacity": 5, "available": 5},
     "south": {"sku": "WIDGET", "capacity": 5, "available": 5}
-  }
+  },
+  "Payment": {},
+  "Delivery": {}
 }

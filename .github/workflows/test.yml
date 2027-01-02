@@ -99,6 +99,13 @@ jobs:
           intent --spec examples/warehouse/warehouse.intent --db "$RUNNER_TEMP/warehouse.db" \
             run fulfil_orders --handlers examples/warehouse/handlers.toml \
             | python -c 'import json,sys; r=json.load(sys.stdin); assert r["achieved"] and len(r["failed"]) == 2, r'
+          for given in "receive order=D-new order.sku=WIDGET order.quantity=4" "pay payment=P-1 order=D-new" \
+            "deliver delivery=T-1 stock=south delivery.quantity=10"; do
+            intent --spec examples/warehouse/warehouse.intent --db "$RUNNER_TEMP/warehouse.db" input $given >/dev/null
+          done
+          intent --spec examples/warehouse/warehouse.intent --db "$RUNNER_TEMP/warehouse.db" \
+            run ship_order order=D-new --handlers examples/warehouse/handlers.toml \
+            | python -c 'import json,sys; r=json.load(sys.stdin); assert r["achieved"] and len(r["executed"]) == 3, r'
           intent --spec examples/warehouse/warehouse.intent --db "$RUNNER_TEMP/warehouse.db" \
             run recall_orders --handlers examples/warehouse/handlers.toml \
-            | python -c 'import json,sys; r=json.load(sys.stdin); assert len(r["executed"]) == 2, r'
+            | python -c 'import json,sys; r=json.load(sys.stdin); assert len(r["executed"]) == 3, r'
