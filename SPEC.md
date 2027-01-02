@@ -225,7 +225,7 @@ It is written like a capability ([§3.4](#34-capability)), with these difference
 
 ### 3.9 `cleanup`
 
-*New since v0.11.* A cleanup says that an old record may be removed ([§9.2.2](#922-cleanups)). The planner and the analysis never use it.
+*New in v0.12.* A cleanup says that an old record may be removed ([§9.2.2](#922-cleanups)). The planner and the analysis never use it.
 
 ```text
 cleanup close(old order: Order, stock: Stock):
@@ -575,7 +575,7 @@ This uses locks on `<database>.door` and `<database>.queue`, which the system fr
 
 #### 9.2.2 Cleanups
 
-*New since v0.11.* `clean_up(unchanged_for, dry_run)` removes old records ([§3.9](#39-cleanup)). On the command line this is `intent cleanup --unchanged-for DAYS`, with `--dry-run` to only say what would be removed. Both give the IDs for each cleanup.
+*New in v0.12.* `clean_up(unchanged_for, dry_run)` removes old records ([§3.9](#39-cleanup)). On the command line this is `intent cleanup --unchanged-for DAYS`, with `--dry-run` to only say what would be removed. Both give the IDs for each cleanup.
 
 It runs in one `BEGIN IMMEDIATE` transaction:
 

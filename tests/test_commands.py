@@ -422,6 +422,13 @@ class CommandLineTests(CommandsTestCase):
             )
             self.assertEqual(tracking()["D-new"], "PARCEL-3")
 
+            # What is shipped may be cleaned up, but not so soon.
+            look = self.intent(*spec, "cleanup", "--unchanged-for", "0", "--dry-run")
+            self.assertEqual(look["removed"], {"file_payment": ["P-1"], "close": ["A-small", "B-large", "D-new"]})
+            self.assertEqual(
+                self.intent(*spec, "cleanup", "--unchanged-for", "90")["removed"], {"file_payment": [], "close": []}
+            )
+
             # A later run cancels the parcels, which the courier only knows by the recorded numbers.
             result = self.intent(*spec, "run", "recall_orders", *handlers)
             self.assertEqual(

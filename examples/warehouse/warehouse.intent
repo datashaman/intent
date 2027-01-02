@@ -1,5 +1,5 @@
 # Fulfilment, with a courier that gives each parcel a tracking number and can cancel it, and with new orders,
-# payments and deliveries that come in while it is in use.
+# payments and deliveries that come in while it is in use. Finished orders can be cleaned up.
 domain warehouse
 
 entity Order:
@@ -44,6 +44,20 @@ input deliver(new delivery: Delivery, stock: Stock):
     set stock.capacity += delivery.quantity
     set stock.available += delivery.quantity
     emits GoodsDelivered
+
+# What may be removed once it is finished, if somebody runs `intent cleanup`. An order stays until its payment is gone.
+
+cleanup file_payment(old payment: Payment, order: Order):
+    requires payment.order == order.id
+    requires order.status == shipped
+    emits PaymentFiled
+
+cleanup close(old order: Order, stock: Stock):
+    requires order.status == shipped
+    requires order.stock == stock.id
+    # The goods have left, so the warehouse holds that much less.
+    set stock.capacity -= order.quantity
+    emits OrderClosed
 
 # What Intent can do.
 

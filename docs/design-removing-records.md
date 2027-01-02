@@ -136,4 +136,4 @@ All six recommendations were accepted.
 2. **The cleanup:** the language, `intent check`, `intent cleanup` with `--dry-run`, and the rules of §4 and §5.
 3. **With real steps:** the rules of §6. The tests that kill Intent at many points then also clean up in between, and check that no step is done twice and no open order disappears.
 
-After that, the warehouse example gets the two cleanups from §4.
+After that, the warehouse example gets the two cleanups from §4 (done; see [the guide](../examples/README.md#cleaning-up-old-orders)).

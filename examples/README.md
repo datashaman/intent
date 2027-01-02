@@ -5,7 +5,7 @@
 | [Fulfilment](#fulfilment) | Planning around a choice that looks fine but leads nowhere |
 | [Publishing](#publishing) | The same engine in another domain, where the objective is really a script |
 | [Rostering](#rostering) | A realistic problem with many rules and one capability |
-| [Warehouse](#doing-real-work) | Running real commands and MCP tools, including ones that fail or return a value, [new orders](#new-orders-payments-and-deliveries) that come in, and [an assistant](#letting-an-assistant-use-it) that uses all of it |
+| [Warehouse](#doing-real-work) | Running real commands and MCP tools, including ones that fail or return a value, [new orders](#new-orders-payments-and-deliveries) that come in and [old ones](#cleaning-up-old-orders) that go, and [an assistant](#letting-an-assistant-use-it) that uses all of it |
 
 Run the commands from the project root. They use `intent`, which `pip install -e .` provides; `python3 -m intent_runtime` is the same without installing. Each example needs its own database file.
 
@@ -202,6 +202,38 @@ intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
 - **`ship_order` is about one order, `fulfil_orders` about all of them.** Once somebody has paid for 99 widgets, there is no plan for `fulfil_orders` until enough are delivered. The other orders can still be shipped one by one.
 
 [SPEC §3.8](../SPEC.md#38-input) has the exact rules for inputs, and [§9.2.1](../SPEC.md#921-inputs) those for reporting.
+
+### Cleaning up old orders
+
+Shipped orders stay in the database, and after thousands of them everything gets slower. So the spec also says what may be removed once it is finished, each as a `cleanup`:
+
+```text
+cleanup close(old order: Order, stock: Stock):
+    requires order.status == shipped
+    requires order.stock == stock.id
+    set stock.capacity -= order.quantity
+    emits OrderClosed
+```
+
+Another one, `file_payment`, removes the payments of shipped orders. Intent never does this by itself. Look first at what would go:
+
+```sh
+intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
+  cleanup --unchanged-for 0 --dry-run
+```
+
+It names the payment and all three orders, since 0 days means that even something shipped just now counts as old. Normally you'd take a number of days after which you certainly don't need an order any more, and run this every night:
+
+```sh
+intent --spec examples/warehouse/warehouse.intent --db warehouse.db \
+  cleanup --unchanged-for 90
+```
+
+- **It can't be undone.** An order that is gone can't be recalled any more, as in the next section.
+- **The history keeps everything**, so `intent events` still shows the order. This also means that it doesn't erase personal data.
+- **The ID of a removed order is never used again**, so nobody can have it shipped twice.
+
+[SPEC §3.9](../SPEC.md#39-cleanup) has the exact rules for cleanups, and [§9.2.2](../SPEC.md#922-cleanups) those for running them.
 
 ### Using a value later
 
