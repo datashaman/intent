@@ -775,7 +775,7 @@ Classification depends on the start state as well as the specification. The same
 
 ### 9.6 Serving an assistant
 
-*New since v0.10.* `intent mcp-server` is an MCP server over standard input and output, for an assistant to use. It speaks version 2026-07-28 of MCP, and the older versions that begin with a handshake. The spec, the seed, the handlers file and the name of the database are fixed when it starts, and it stops at once if there is a mistake in them.
+*New in v0.11.* `intent mcp-server` is an MCP server over standard input and output, for an assistant to use. It speaks version 2026-07-28 of MCP, and the older versions that begin with a handshake. The spec, the seed, the handlers file and the name of the database are fixed when it starts, and it stops at once if there is a mistake in them.
 
 | Tool | Arguments | Answer |
 |---|---|---|
