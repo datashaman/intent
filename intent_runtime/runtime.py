@@ -18,7 +18,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from .independence import Independence
+from .independence import Independence, parts
 from .language import (
     Capability,
     Checker,
@@ -312,6 +312,17 @@ def remove_old(
             ]
             removals.append((cap, bindings, changes))
     return removals
+
+
+def unmet(domain: Domain, state: State) -> set[tuple[str, int, tuple]]:
+    """The parts that do not hold of the objectives without parameters. Each starts with the name of its objective."""
+    return {
+        (name, id(node), tuple(scope.items()))
+        for name, objective in domain.objectives.items()
+        if name not in domain.objective_parameters
+        for node, scope in parts(state, objective)
+        if not boolean(evaluate(node, domain, state, scope))
+    }
 
 
 def returned_fields(domain: Domain, action: Action) -> dict[str, Field]:
@@ -898,7 +909,8 @@ class Journal:
 
     def clean_up(self, unchanged_for: int, dry_run: bool = False) -> dict[str, list[str]]:
         """Remove what the cleanups of the spec allow, if it has not changed for this many days. Gives the IDs for each
-        cleanup. All of it is removed, or nothing."""
+        cleanup. All of it is removed, or nothing. Raises StepOpen during a real step; effects.between_steps waits for
+        it instead."""
         require(self.domain.cleanups, "The spec has no cleanup, so nothing may be removed")
         require(unchanged_for >= 0, "The number of days must be 0 or more")
         removed: dict[str, list[str]] = {name: [] for name in self.domain.cleanups}
@@ -911,11 +923,17 @@ class Journal:
                 return removed
             later = self._events("committed_at > datetime('now', ?)", before)
             recent = {(change["entity"], change["id"]) for event in later for change in event["changes"]}
+            to_do = unmet(self.domain, state)
             removals = remove_old(self.domain, state, recent)
             try:
                 validate_state(self.domain, state)
             except Rejected as exc:
                 raise Rejected(f"Nothing is removed, because the result would be illegal. {exc}") from exc
+            again = sorted({name for name, *_ in unmet(self.domain, state) - to_do})
+            require(
+                not again,
+                f"Nothing is removed, because {', '.join(again)} relies on it: the next run would do that work again",
+            )
             for cap, bindings, _ in removals:
                 removed[cap.name].append(bindings[cap.old])
             if dry_run or not removals:

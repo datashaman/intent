@@ -57,7 +57,7 @@ Without installing anything, `python3 -m intent_runtime` does the same as `inten
 | `intent run OBJECTIVE order=ID` | The same for one record, if [the objective is about one](SPEC.md#35-invariant-objective-evaluation). Also works for `plan` and `analyse` |
 | `intent analyse OBJECTIVE` | Say whether the objective needs planning at all, or is really a script |
 | `intent input NAME ...` | Report something from outside, such as a new order, if the spec has an [`input`](SPEC.md#38-input) for it. During a run, it waits for the current step |
-| `intent cleanup --unchanged-for DAYS` | Remove old records, if the spec has a [`cleanup`](SPEC.md#39-cleanup) for them. With `--dry-run`, it only says which |
+| `intent cleanup --unchanged-for DAYS` | Remove old records, if the spec has a [`cleanup`](SPEC.md#39-cleanup) for them. With `--dry-run`, it only says which. During a run, it waits for the current step |
 | `intent status` | Show the current state, and which objectives hold |
 | `intent events` | List every recorded change, with values before and after |
 | `intent attempts` | List real steps and what became of them |

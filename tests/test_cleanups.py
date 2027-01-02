@@ -1,13 +1,17 @@
 """Cleanups: what may be removed once it is finished (SPEC 3.9 and 9.2.2)."""
 
 import json
+import os
+import signal
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 from intent_runtime.assistant import Assistant
+from intent_runtime.effects import Handler, between_steps, resolve, run_with_handlers
 from intent_runtime.language import DomainError, Rejected, parse
-from intent_runtime.runtime import Journal, StepOpen, plan
+from intent_runtime.runtime import Journal, Outcome, StepOpen, plan
 from tests.test_inputs import PAY, RECEIVE, ROOT, SPEC, InputCase
 from tests.test_runtime import action
 
@@ -86,7 +90,7 @@ class LanguageTests(unittest.TestCase):
         self.assertEqual(parse(source).cleanups["drop"].old, "old")
 
 
-class CleanUpTests(InputCase):
+class CleanUpCase(InputCase):
     """Order D is shipped from north, E is new, and invoice I is about D."""
 
     def setUp(self):
@@ -115,12 +119,21 @@ class CleanUpTests(InputCase):
         journal.take_in("receive", {"order": "E"}, {"order.sku": "WIDGET", "order.quantity": 1})
         return journal
 
+    def command(self, *arguments):
+        spec = self.directory / "d.intent"
+        spec.write_text(CLEANABLE)
+        spec.with_name("d.seed.json").write_text(json.dumps(self.seed))
+        database = self.directory / "intent.db"
+        return [sys.executable, "-m", "intent_runtime", "--spec", spec, "--db", database, *arguments]
+
     def age(self, journal, days, condition="TRUE"):
         """Let events have happened this many days ago."""
         journal.connection.execute(
             f"UPDATE events SET committed_at = datetime('now', ?) WHERE {condition}", (f"-{days} days",)
         )
 
+
+class CleanUpTests(CleanUpCase):
     def test_what_is_finished_goes_and_the_rest_stays(self):
         journal = self.finished()
         before = journal.snapshot()
@@ -139,6 +152,7 @@ class CleanUpTests(InputCase):
         self.assertEqual(kept, before[1]["Order"]["D"])
         self.assertEqual(journal.clean_up(0), {"file_invoice": [], "close": []})
         self.assertEqual(journal.snapshot(), (revision, state))
+        self.assert_history_explains_state(journal)
 
     def test_only_what_has_not_changed_for_so_long(self):
         journal = self.finished()
@@ -212,6 +226,43 @@ cleanup drop(old s: S):
                 journal.clean_up(0, dry_run)
         self.assertEqual((journal.snapshot(), journal.events()), before)
 
+    def test_work_is_not_done_again_because_its_result_was_removed(self):
+        source = """domain d
+entity Region:
+    open: bool
+entity Report:
+    region: ref(Region)
+    sent: bool
+input write(new report: Report):
+    set report.sent = false
+    emits Written
+capability send(report: Report):
+    requires not report.sent
+    set report.sent = true
+    emits Sent
+cleanup drop(old report: Report):
+    requires report.sent
+    emits Dropped
+objective informed:
+    ensure forall region in Region:
+        exists(report in Report, report.region == region.id and report.sent)
+objective all_sent:
+    ensure forall report in Report:
+        report.sent
+"""
+        # Also if the objective was not met yet, because of another region.
+        for regions in ("a", "ab"):
+            seed = {"Region": {region: {"open": True} for region in regions}, "Report": {}}
+            with self.subTest(regions), Journal(":memory:", source, parse(source), seed) as journal:
+                for new_id in ("r1", "r2"):
+                    journal.take_in("write", {"report": new_id}, {"report.region": "a"})
+                journal.commit(action("send", report="r1"), 2)
+                before = journal.snapshot()
+                for dry_run in (True, False):
+                    with self.assertRaisesRegex(DomainError, "Nothing is removed, because informed relies on it"):
+                        journal.clean_up(0, dry_run)
+                self.assertEqual(journal.snapshot(), before)
+
     def test_an_id_is_not_used_again(self):
         journal = self.finished()
         journal.clean_up(0)
@@ -268,17 +319,11 @@ cleanup drop(old s: S):
 
     def test_from_the_command_line(self):
         self.finished().close()
-        spec, seed = self.directory / "d.intent", self.directory / "d.seed.json"
-        spec.write_text(CLEANABLE)
-        seed.write_text(json.dumps(self.seed))
 
         def intent(*arguments):
-            command = [sys.executable, "-m", "intent_runtime", "--spec", spec, "--db", self.directory / "intent.db"]
-            return subprocess.run([*command, *arguments], cwd=ROOT, capture_output=True, text=True)
+            return subprocess.run(self.command(*arguments), cwd=ROOT, capture_output=True, text=True)
 
-        self.assertEqual(
-            json.loads(intent("check", str(spec)).stdout)["checked"][0]["cleanups"], ["file_invoice", "close"]
-        )
+        self.assertEqual(json.loads(intent("check").stdout)["checked"][0]["cleanups"], ["file_invoice", "close"])
         self.assertIn("--unchanged-for", intent("cleanup").stderr)
         removed = {"file_invoice": ["I"], "close": ["D"]}
         found = json.loads(intent("cleanup", "--unchanged-for", "0", "--dry-run").stdout)
@@ -290,6 +335,122 @@ cleanup drop(old s: S):
         self.assertIn("Unknown Order ID: X", intent("plan", "ship_order", "order=X").stderr)
         other = ("--spec", str(ROOT / "examples" / "fulfilment.intent"), "--db", str(self.directory / "other.db"))
         self.assertIn("The spec has no cleanup", intent(*other, "cleanup", "--unchanged-for", "0").stderr)
+
+
+class RealStepsTests(CleanUpCase):
+    """Cleaning up while a run is busy. Order D is finished, and E is still to be shipped."""
+
+    def handlers(self, perform):
+        return {name: Handler(perform) for name in self.domain.capabilities}
+
+    def ready(self, name="intent.db"):
+        journal = self.finished(name)
+        journal.take_in("pay", {"payment": "Q", "order": "E"}, {"payment.amount": 1})
+        journal.allow_real_steps()
+        return journal
+
+    def test_it_goes_before_the_next_step(self):
+        cleaners = []
+
+        def perform(step):
+            if not cleaners:
+                cleaners.append(
+                    subprocess.Popen(
+                        self.command("cleanup", "--unchanged-for", "0"),
+                        cwd=ROOT,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                )
+                self.assertEqual(cleaners[0].stderr.readline(), "Waiting for a real step\n")
+
+        journal = self.ready()
+        earlier = len(journal.events())
+        run_with_handlers(journal, "fulfil_orders", self.handlers(perform))
+        self.assertEqual(cleaners[0].communicate(timeout=30), (None, ""))
+        self.assertEqual(cleaners[0].returncode, 0)
+        names = [event["capability"] for event in journal.events()[earlier:]]
+        self.assertEqual(names, ["reserve", "file_invoice", "close", "pack", "ship"])
+        self.assert_history_explains_state(journal)
+
+    def test_a_command_of_a_step_does_not_wait_for_itself(self):
+        journal = self.ready()
+        other = self.open()
+
+        def perform(step):
+            with mock.patch.dict(os.environ, {"INTENT_KEY": step.key}), self.assertRaises(StepOpen):
+                between_steps(other, lambda: other.clean_up(0))
+
+        run_with_handlers(journal, "fulfil_orders", self.handlers(perform))
+        self.assertEqual(between_steps(other, lambda: other.clean_up(0))["close"], ["D", "E"])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_nothing_is_lost_or_doubled_if_a_run_or_a_cleanup_dies(self):
+        """Kill one of them before every database statement and around every step, while the other goes on."""
+        world = self.directory / "world"
+        for victim in ("run", "cleanup"):
+            for when in range(1, 200):
+                name = f"{victim}{when}.db"
+                self.ready(name).close()
+                world.write_text("")
+                points = 0
+
+                def point(_=None, when=when):
+                    nonlocal points
+                    points += 1
+                    if points == when:
+                        os.kill(os.getpid(), signal.SIGKILL)
+
+                def perform(step):
+                    with world.open("a") as file:
+                        file.write(step.key + "\n")
+
+                def fragile(step, point=point, perform=perform):
+                    point()
+                    perform(step)
+                    point()
+
+                def work(what, name=name, victim=victim, point=point, perform=perform, fragile=fragile):
+                    with Journal(self.directory / name, CLEANABLE, self.domain, self.seed) as journal:
+                        if what == victim:
+                            journal.connection.set_trace_callback(point)
+                        if what == "run":
+                            handlers = self.handlers(fragile if victim == "run" else perform)
+                            run_with_handlers(journal, "fulfil_orders", handlers)
+                        else:
+                            between_steps(journal, lambda: journal.clean_up(0))
+
+                children = {}
+                for what in ("run", "cleanup"):
+                    children[what] = os.fork()
+                    if children[what] == 0:
+                        code = 1
+                        try:
+                            work(what)
+                            code = 0
+                        except StepOpen:
+                            code = 3
+                        finally:
+                            os._exit(code)
+                ended = {what: os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) for what, pid in children.items()}
+                self.assertIn(ended[victim], (0, -signal.SIGKILL))
+                self.assertIn(ended["cleanup" if victim == "run" else "run"], (0, 3) if victim == "run" else (0,))
+                with Journal(self.directory / name, CLEANABLE, self.domain, self.seed) as journal:
+                    attempt = journal.open_attempt()
+                    if attempt:
+                        done = attempt.key in world.read_text().split()
+                        resolve(journal, attempt.id, Outcome.DONE if done else Outcome.NOT_DONE)
+                    run_with_handlers(journal, "fulfil_orders", self.handlers(perform))
+                    between_steps(journal, lambda journal=journal: journal.clean_up(0))
+                    names = sorted(event["capability"] for event in journal.events()[8:])
+                    self.assertEqual(names, ["close", "close", "file_invoice", "pack", "reserve", "ship"])
+                    self.assertEqual(len(world.read_text().split()), 3)
+                    self.assert_history_explains_state(journal)
+                if ended[victim] == 0:
+                    break
+            self.assertEqual(ended[victim], 0)
+            self.assertGreater(when, 5)
 
 
 if __name__ == "__main__":

@@ -106,6 +106,21 @@ def members(mask: int) -> Iterator[int]:
         mask ^= low
 
 
+def parts(state: State, node: ast.expr, scope: Scope | None = None) -> Iterator[tuple[ast.expr, Scope]]:
+    """Split a predicate into parts that must all hold: one per record for ``forall``, one per operand for ``and``
+    (unless an operand is a null guard, which others may rely on)."""
+    scope = scope or {}
+    if isinstance(node, ast.Call) and node.func.id == "forall":
+        alias, entity = binder(node.args[0])
+        for record in sorted(state[entity]):
+            yield from parts(state, node.args[1], {**scope, alias: (entity, record)})
+    elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And) and not facts(node, True):
+        for value in node.values:
+            yield from parts(state, value, scope)
+    else:
+        yield node, scope
+
+
 class Independence:
     """What each ground action reads and writes. Sets of actions are bit masks over ``self.actions``.
 
@@ -125,13 +140,13 @@ class Independence:
         self.steps = [step for step in steps if id(step) in possible]
         self.actions = [step.action for step in self.steps]
         self.scopes = [step.scope for step in self.steps]
-        self.goals = [(node, inner, self.reads(node, inner)) for node, inner in self.parts(objective, scope)]
+        self.goals = [(node, inner, self.reads(node, inner)) for node, inner in parts(state, objective, scope)]
         self.index()
 
     def index(self) -> None:
         """Look up everything by field. A rule about all records reads thousands of fields, and as many actions can
         break it, so each rule is kept once, and what follows from it is only worked out for actions that are tried."""
-        self.rules = [self.reads(*part) for rule in self.domain.invariants.values() for part in self.parts(rule)]
+        self.rules = [self.reads(*part) for rule in self.domain.invariants.values() for part in parts(self.state, rule)]
         self.rules_on: dict[Variable, list[int]] = {}  # the rules that read a field
         for k, used in enumerate(self.rules):
             for variable in used:
@@ -212,20 +227,6 @@ class Independence:
             if all(reach.can_hold(*goal) for goal in self.goals):
                 return rounds
         return None
-
-    def parts(self, node: ast.expr, scope: Scope | None = None) -> Iterator[tuple[ast.expr, Scope]]:
-        """Split a predicate into parts that must all hold: one per record for ``forall``, one per operand
-        for ``and`` (unless an operand is a null guard, which others may rely on)."""
-        scope = scope or {}
-        if isinstance(node, ast.Call) and node.func.id == "forall":
-            alias, entity = binder(node.args[0])
-            for record in sorted(self.state[entity]):
-                yield from self.parts(node.args[1], {**scope, alias: (entity, record)})
-        elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And) and not facts(node, True):
-            for value in node.values:
-                yield from self.parts(value, scope)
-        else:
-            yield node, scope
 
     def reads(self, node: ast.expr, scope: Scope) -> set[Variable]:
         """Every changeable field the value of ``node`` could depend on."""

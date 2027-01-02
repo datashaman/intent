@@ -1,6 +1,6 @@
 # Design: removing old records
 
-**Status:** accepted, including the recommendations in [§8](#8-decisions). [§9](#9-building-and-testing-it) lists the stages. The first two are built; SPEC [§3.9](../SPEC.md#39-cleanup) and [§9.2.2](../SPEC.md#922-cleanups) describe the cleanup exactly.
+**Status:** accepted, including the recommendations in [§8](#8-decisions). [§9](#9-building-and-testing-it) lists the stages. All three are built; SPEC [§3.9](../SPEC.md#39-cleanup) and [§9.2.2](../SPEC.md#922-cleanups) describe the cleanup exactly.
 
 Since v0.10, [new records can come in](design-adding-records.md) while Intent is in use. Nothing ever goes out, so a database only grows. I measured what that costs with the warehouse example, and tried out the ideas below in a copy of the code.
 
@@ -104,7 +104,7 @@ Asking for a plan for a removed order says that it was removed and when, instead
 
 - **A cleanup waits for the current step**, like an input, and the run plans again afterwards.
 - **If the outcome of a step is unknown, it is refused.** That step has to be settled first.
-- **A cleanup must not create work.** If an objective asks that *some* report has been sent, and that report is removed, the next run would send another one. So a cleanup is refused if an objective that was met would no longer be met. This covers objectives without parameters; for the others, there is no telling which records somebody will ask about.
+- **A cleanup must not create work.** If an objective asks that *some* report has been sent, and that report is removed, the next run would send another one. So a cleanup is refused if a part of an objective that was met would no longer be met. (A part, because otherwise one region without a report would allow removing those of all other regions.) This covers objectives without parameters; for the others, there is no telling which records somebody will ask about.
 
 ## 7. What can still go wrong
 

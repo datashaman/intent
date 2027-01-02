@@ -582,10 +582,13 @@ It runs in one `BEGIN IMMEDIATE` transaction:
 1. A record is **recent** if an event of the last `unchanged_for` days changed one of its fields. A record that no event has changed comes from the seed. It counts as old as the first event, so if that is recent or there is none, nothing is removed.
 2. The cleanups are applied in the order of the spec, each to every record of its `old` entity, by ID. A record stays if it is recent, if another record referred to it when this cleanup began, if it is tied to a record that doesn't exist, or if a precondition is false. Otherwise the effects are applied and the record is removed. A record that the effects change is recent from then on.
 3. The resulting state is validated, once. If it is not valid → `Rejected`.
-4. While an attempt is open ([§9.4](#94-real-steps)), the cleanup is refused with `StepOpen`, unless it is a dry run.
-5. The state is written, together with one event and one revision for each removed record. Its `capability` is the name of the cleanup, and its change list also has every field of the removed record, with `null` as the value after.
+4. Objectives without parameters are split into parts, as invariants are in [§9.1.3](#913-independent-actions). If a part held before and no longer does → `DomainError`. Otherwise the next run would do work again because its result was removed.
+5. While an attempt is open ([§9.4](#94-real-steps)), the cleanup is refused with `StepOpen`, unless it is a dry run.
+6. The state is written, together with one event and one revision for each removed record. Its `capability` is the name of the cleanup, and its change list also has every field of the removed record, with `null` as the value after.
 
 On any failure nothing is written. Like an input, a cleanup is accepted without handlers in a database that is used for real steps.
+
+**During a run with handlers**, `intent cleanup` waits for its turn like an input ([§9.2.1](#921-inputs)), without a limit. In Python, `between_steps(journal, change)` from `intent_runtime.effects` does this for any `change`, such as `lambda: journal.clean_up(90)`. A handler MUST NOT clean up its own database. A dry run doesn't wait.
 
 **The ID of a removed record is never used again.** An input that needs the record, or would add a new one with that ID, is refused with `DomainError`, and so is `plan`, `run` or `analyse` on the command line for an objective about it. The message says when it was removed. Reporting an input again still works as in [§9.2.1](#921-inputs), because that only looks at the events.
 
@@ -872,7 +875,7 @@ All errors derive from `DomainError` (itself a `ValueError`):
 | `StepFailed` | A real step was not done ([§9.4](#94-real-steps)). `run` handles this itself by planning around it |
 | `Blocked` | A kind of `NoPlan`: there is no plan without the steps that failed in this run |
 | `Unsettled` | A real step may or may not have happened, and a person has to find out |
-| `StepOpen` | An input was refused, because the outcome of a real step is not known |
+| `StepOpen` | An input or a cleanup was refused, because the outcome of a real step is not known |
 | `Busy` | Another run with handlers, or a process it started, is still working on the database |
 
 ## 10. Limitations and out of scope

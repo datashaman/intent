@@ -203,7 +203,17 @@ def report(
     wait: float = math.inf,
     waiting: Callable[[], None] = lambda: None,
 ) -> tuple[dict[str, Any], bool]:
-    """Record an input, like ``Journal.take_in``, but wait until a real step that is going on is finished. Calls
+    """Record an input, like ``Journal.take_in``, but wait for a real step that is going on (see between_steps)."""
+    return between_steps(journal, lambda: journal.take_in(name, bindings, given), wait, waiting)
+
+
+def between_steps(
+    journal: Journal,
+    change: Callable[[], Any],
+    wait: float = math.inf,
+    waiting: Callable[[], None] = lambda: None,
+) -> Any:
+    """Call ``change``, which changes the state from outside, once a real step that is going on is finished. Calls
     ``waiting`` once if it has to wait, and raises Busy after ``wait`` seconds.
 
     Don't call this from a handler for the same database: it would wait for the step that is waiting for it."""
@@ -214,7 +224,7 @@ def report(
         real = journal.has_real_steps()
         with Visit(journal, wait, waiting) if real else nullcontext():
             try:
-                return journal.take_in(name, bindings, given)
+                return change()
             except StepOpen:
                 if real:  # nobody is working on that step any more, or we would still be waiting
                     raise

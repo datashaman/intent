@@ -157,6 +157,8 @@ class InputCase(unittest.TestCase):
                 record = state[change["entity"]].setdefault(change["id"], {})
                 self.assertEqual(record.get(change["field"]), change["before"])
                 record[change["field"]] = change["after"]
+            if cleanup := self.domain.cleanups.get(event["capability"]):
+                del state[cleanup.parameters[cleanup.old]][event["bindings"][cleanup.old]]
         self.assertEqual(journal.snapshot(), (len(events), state))
         self.assertEqual([e["revision"] for e in events], list(range(1, len(events) + 1)))
         validate_state(self.domain, state)

@@ -13,7 +13,7 @@ from . import __version__
 from .assistant import Assistant
 from .commands import DEFAULT_TIMEOUT, load_handlers
 from .drafts import draft
-from .effects import Unsettled, report, resolve, run_with_handlers
+from .effects import Unsettled, between_steps, report, resolve, run_with_handlers
 from .language import DomainError, Field, describe, parse, require
 from .mcp import NotCalled
 from .runtime import (
@@ -71,6 +71,10 @@ def values_from(journal: Journal, arguments: list[str]) -> dict[str, Any]:
     return typed(named(arguments, "--value must look like order.tracking=1Z999"), fields, "--value ")
 
 
+def say_waiting() -> None:
+    print("Waiting for a real step", file=sys.stderr)
+
+
 def take_in(journal: Journal, name: str, arguments: list[str], wait: float) -> dict[str, Any]:
     """Record an input. ``order=D-new`` says which record, and ``order.quantity=4`` gives a field of the new one."""
     source = journal.domain.inputs.get(name)
@@ -81,9 +85,7 @@ def take_in(journal: Journal, name: str, arguments: list[str], wait: float) -> d
     values = {k: text for k, text in texts.items() if "." in k}
     require(wait >= 0, "--wait must be 0 or more")
     given = typed(values, given_fields(journal.domain, source))
-    event, is_new = report(
-        journal, name, bindings, given, wait, lambda: print("Waiting for a real step", file=sys.stderr)
-    )
+    event, is_new = report(journal, name, bindings, given, wait, say_waiting)
     return event | {"reported_before": not is_new}
 
 
@@ -313,7 +315,10 @@ def main() -> int:
             elif args.command == "input":
                 output = take_in(journal, args.name, args.given, args.wait)
             elif args.command == "cleanup":
-                removed = journal.clean_up(args.unchanged_for, args.dry_run)
+                if args.dry_run:  # changes nothing, so there is no need to wait
+                    removed = journal.clean_up(args.unchanged_for, dry_run=True)
+                else:
+                    removed = between_steps(journal, lambda: journal.clean_up(args.unchanged_for), waiting=say_waiting)
                 output = {"revision": journal.snapshot()[0], "dry_run": args.dry_run, "removed": removed}
             elif args.command == "attempts":
                 output = [asdict(attempt) | {"action": str(attempt.action)} for attempt in journal.attempts()]
